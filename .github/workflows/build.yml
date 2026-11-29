@@ -1,12 +1,12 @@
-name: "Rabbids: Party of Legends - IPA (No-BC)"
+name: "Donkey Kong Country Returns HD - IPA (No-BC)"
 
 "on":
   workflow_dispatch:
     inputs:
       drive_folder_id:
-        description: "Google Drive folder ID holding the Rabbids: Party of Legends base game, required update, and optional DLC files"
+        description: "Google Drive folder ID holding the Donkey Kong Country Returns HD base game file (.NSP/.XCI/.NSZ/.XCZ); update and DLC files are not required"
         required: true
-        default: ""
+        default: "1TtOk7tvIWFZvdgyPATPyNWKpWNcwOGpx"
       output_folder_id:
         description: "Drive folder ID to put the finished IPA in (empty = the same folder as the game files)"
         required: false
@@ -64,7 +64,7 @@ jobs:
           PROD_KEYS: ${{ secrets.PROD_KEYS }}
         run: |
           set -euo pipefail
-          GAME_DIR="$RUNNER_TEMP/rabbidspartyoflegends"
+          GAME_DIR="$RUNNER_TEMP/donkeykongcountryreturnshd"
           mkdir -p "$GAME_DIR"
 
           for name in GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET GOOGLE_REFRESH_TOKEN FOLDER_ID PROD_KEYS; do
@@ -116,28 +116,6 @@ jobs:
           if not games:
               raise SystemExit("No .nsp/.xci/.nsz/.xcz files found in that Drive folder")
 
-          # This game's base program is sparse and cannot be extracted without its update.
-          # The title IDs are also present in the standard NXNative package filenames.
-          base_title_id = "01008970149b0000"
-          update_title_id = "01008970149b0800"
-          base_files = [f for f in games if base_title_id in f["name"].lower()]
-          update_files = [f for f in games if update_title_id in f["name"].lower()]
-          if not base_files:
-              raise SystemExit(
-                  "Missing Rabbids: Party of Legends base package "
-                  f"({base_title_id.upper()}) in the Drive folder"
-              )
-          if not update_files:
-              raise SystemExit(
-                  "Missing the required Rabbids: Party of Legends update package "
-                  f"({update_title_id.upper()}); the base package alone cannot be extracted"
-              )
-          print(
-              "Verified required packages: %d base, %d update; other game files (including DLC) will also be included"
-              % (len(base_files), len(update_files)),
-              flush=True,
-          )
-
           def download(f, dest):
               md5 = hashlib.md5()
               got = 0
@@ -179,20 +157,23 @@ jobs:
           ls -lh "$GAME_DIR"
           df -h /
 
-      - name: "Build unsigned Rabbids: Party of Legends IPA"
+      - name: "Build unsigned Donkey Kong Country Returns HD IPA"
         working-directory: nxnative
         env:
           DM_NO_BC_ASTC: all
         run: |
           set -euo pipefail
-          BUILD_LOG="$RUNNER_TEMP/rabbidspartyoflegends-build.log"
+          BUILD_LOG="$RUNNER_TEMP/donkeykongcountryreturnshd-build.log"
           "$RUNNER_TEMP/nx-venv/bin/python" scripts/build_ipa_from_nsp.py \
-            "$RUNNER_TEMP/rabbidspartyoflegends" \
+            "$RUNNER_TEMP/donkeykongcountryreturnshd" \
             -k "$RUNNER_TEMP/prod.keys" \
             --allow-other-metal \
+            --title-id 01009D901BC56000 \
+            --package v0 \
+            --app-name "Donkey Kong Country Returns HD" \
             --romfs separate \
             --keep-extracted \
-            -o "$RUNNER_TEMP/RABBIDS-PARTY-OF-LEGENDS.ipa" 2>&1 | tee "$BUILD_LOG"
+            -o "$RUNNER_TEMP/DONKEY-KONG-COUNTRY-RETURNS-HD.ipa" 2>&1 | tee "$BUILD_LOG"
 
           python3 - "$BUILD_LOG" "$GITHUB_ENV" <<'PY'
           import os
@@ -226,7 +207,7 @@ jobs:
           GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
           OUTPUT_FOLDER_ID: ${{ inputs.output_folder_id }}
           DRIVE_FOLDER_ID: ${{ inputs.drive_folder_id }}
-          IPA: ${{ runner.temp }}/RABBIDS-PARTY-OF-LEGENDS.ipa
+          IPA: ${{ runner.temp }}/DONKEY-KONG-COUNTRY-RETURNS-HD.ipa
           ROMFS_IMAGE: ${{ env.ROMFS_IMAGE }}
         run: |
           set -euo pipefail
@@ -345,7 +326,7 @@ jobs:
                   raise RuntimeError(f"Drive upload for {remote_name} ended without a completed response")
               print(f"Drive upload complete: {remote_name} (file ID: {result.get('id', 'unknown')})", flush=True)
 
-          upload_file(os.environ["IPA"], "RABBIDS-PARTY-OF-LEGENDS.ipa")
+          upload_file(os.environ["IPA"], "DONKEY-KONG-COUNTRY-RETURNS-HD.ipa")
           upload_file(os.environ["ROMFS_IMAGE"], "RomFS.img")
           PY
 
@@ -353,10 +334,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rabbids-party-of-legends-build-logs
+          name: donkey-kong-country-returns-hd-build-logs
           path: |
-            ${{ runner.temp }}/rabbidspartyoflegends/*_build/logs/**
-            ${{ runner.temp }}/rabbidspartyoflegends/*_build/profile/**
+            ${{ runner.temp }}/donkeykongcountryreturnshd/*_build/logs/**
+            ${{ runner.temp }}/donkeykongcountryreturnshd/*_build/profile/**
           if-no-files-found: warn
           retention-days: 7
 
