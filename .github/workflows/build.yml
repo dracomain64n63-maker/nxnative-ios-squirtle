@@ -1,12 +1,12 @@
-name: "Donkey Kong Country Returns HD - IPA (No-BC)"
+name: "Amanda the Adventurer - IPA (No-BC)"
 
 "on":
   workflow_dispatch:
     inputs:
       drive_folder_id:
-        description: "Google Drive folder ID holding the Donkey Kong Country Returns HD base game file (.NSP/.XCI/.NSZ/.XCZ); update and DLC files are not required"
+        description: "Google Drive folder ID holding only the Amanda the Adventurer base-game NSP and update NSP"
         required: true
-        default: "1TtOk7tvIWFZvdgyPATPyNWKpWNcwOGpx"
+        default: ""
       output_folder_id:
         description: "Drive folder ID to put the finished IPA in (empty = the same folder as the game files)"
         required: false
@@ -64,7 +64,7 @@ jobs:
           PROD_KEYS: ${{ secrets.PROD_KEYS }}
         run: |
           set -euo pipefail
-          GAME_DIR="$RUNNER_TEMP/donkeykongcountryreturnshd"
+          GAME_DIR="$RUNNER_TEMP/amandatheadventurer"
           mkdir -p "$GAME_DIR"
 
           for name in GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET GOOGLE_REFRESH_TOKEN FOLDER_ID PROD_KEYS; do
@@ -74,7 +74,7 @@ jobs:
           GAME_DIR="$GAME_DIR" "$RUNNER_TEMP/nx-venv/bin/python" - <<'PY'
           import hashlib, json, os, time, urllib.error, urllib.parse, urllib.request
 
-          GAME_EXT = (".nsp", ".xci", ".nsz", ".xcz")
+          GAME_EXT = (".nsp",)
 
           def token():
               data = urllib.parse.urlencode({
@@ -110,11 +110,37 @@ jobs:
               if not next_page:
                   break
               params["pageToken"] = next_page
-          # Only game files: the folder may also hold finished IPAs or other things
-          games = [f for f in files if f["name"].lower().endswith(GAME_EXT)]
-          print("Folder holds %d file(s), %d game file(s)" % (len(files), len(games)), flush=True)
-          if not games:
-              raise SystemExit("No .nsp/.xci/.nsz/.xcz files found in that Drive folder")
+          # This workflow intentionally accepts NSP files only and selects exactly
+          # one base-game package plus exactly one update package. DLC and all other
+          # files in the Drive folder are ignored.
+          nsps = [f for f in files if f["name"].lower().endswith(GAME_EXT)]
+          print("Folder holds %d file(s), %d NSP file(s)" % (len(files), len(nsps)), flush=True)
+          if not nsps:
+              raise SystemExit("No .nsp files found in that Drive folder")
+
+          base_title_id = "010066401c466000"
+          update_title_id = "010066401c466800"
+          base_files = [f for f in nsps if base_title_id in f["name"].lower()]
+          update_files = [f for f in nsps if update_title_id in f["name"].lower()]
+
+          if len(base_files) != 1:
+              names = ", ".join(f["name"] for f in base_files) or "none"
+              raise SystemExit(
+                  "Expected exactly one Amanda the Adventurer base NSP "
+                  f"({base_title_id.upper()}), found {len(base_files)}: {names}"
+              )
+          if len(update_files) != 1:
+              names = ", ".join(f["name"] for f in update_files) or "none"
+              raise SystemExit(
+                  "Expected exactly one Amanda the Adventurer update NSP "
+                  f"({update_title_id.upper()}), found {len(update_files)}: {names}"
+              )
+
+          selected_files = [base_files[0], update_files[0]]
+          print("Verified exactly two required packages:", flush=True)
+          for f in selected_files:
+              print("  " + f["name"], flush=True)
+          print("No DLC or additional game files will be downloaded.", flush=True)
 
           def download(f, dest):
               md5 = hashlib.md5()
@@ -133,7 +159,7 @@ jobs:
                   raise IOError("md5 mismatch: got %s, expected %s" % (md5.hexdigest(), f["md5Checksum"]))
 
           bad = []
-          for f in games:
+          for f in selected_files:
               dest = os.path.join(os.environ["GAME_DIR"], f["name"])
               print("Downloading", f["name"], f.get("size"), flush=True)
               for attempt in range(1, 5):
@@ -153,27 +179,24 @@ jobs:
 
           printf '%s' "$PROD_KEYS" > "$RUNNER_TEMP/prod.keys"
           test -s "$RUNNER_TEMP/prod.keys"
-          echo "Total game files prepared: $(find "$GAME_DIR" -maxdepth 1 -type f | wc -l | tr -d ' ')"
+          echo "Total selected NSPs prepared: $(find "$GAME_DIR" -maxdepth 1 -type f | wc -l | tr -d ' ')"
           ls -lh "$GAME_DIR"
           df -h /
 
-      - name: "Build unsigned Donkey Kong Country Returns HD IPA"
+      - name: "Build unsigned Amanda the Adventurer IPA"
         working-directory: nxnative
         env:
           DM_NO_BC_ASTC: all
         run: |
           set -euo pipefail
-          BUILD_LOG="$RUNNER_TEMP/donkeykongcountryreturnshd-build.log"
+          BUILD_LOG="$RUNNER_TEMP/amandatheadventurer-build.log"
           "$RUNNER_TEMP/nx-venv/bin/python" scripts/build_ipa_from_nsp.py \
-            "$RUNNER_TEMP/donkeykongcountryreturnshd" \
+            "$RUNNER_TEMP/amandatheadventurer" \
             -k "$RUNNER_TEMP/prod.keys" \
             --allow-other-metal \
-            --title-id 01009D901BC56000 \
-            --package v0 \
-            --app-name "Donkey Kong Country Returns HD" \
             --romfs separate \
             --keep-extracted \
-            -o "$RUNNER_TEMP/DONKEY-KONG-COUNTRY-RETURNS-HD.ipa" 2>&1 | tee "$BUILD_LOG"
+            -o "$RUNNER_TEMP/AMANDA-THE-ADVENTURER.ipa" 2>&1 | tee "$BUILD_LOG"
 
           python3 - "$BUILD_LOG" "$GITHUB_ENV" <<'PY'
           import os
@@ -207,7 +230,7 @@ jobs:
           GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
           OUTPUT_FOLDER_ID: ${{ inputs.output_folder_id }}
           DRIVE_FOLDER_ID: ${{ inputs.drive_folder_id }}
-          IPA: ${{ runner.temp }}/DONKEY-KONG-COUNTRY-RETURNS-HD.ipa
+          IPA: ${{ runner.temp }}/AMANDA-THE-ADVENTURER.ipa
           ROMFS_IMAGE: ${{ env.ROMFS_IMAGE }}
         run: |
           set -euo pipefail
@@ -326,7 +349,7 @@ jobs:
                   raise RuntimeError(f"Drive upload for {remote_name} ended without a completed response")
               print(f"Drive upload complete: {remote_name} (file ID: {result.get('id', 'unknown')})", flush=True)
 
-          upload_file(os.environ["IPA"], "DONKEY-KONG-COUNTRY-RETURNS-HD.ipa")
+          upload_file(os.environ["IPA"], "AMANDA-THE-ADVENTURER.ipa")
           upload_file(os.environ["ROMFS_IMAGE"], "RomFS.img")
           PY
 
@@ -334,10 +357,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: donkey-kong-country-returns-hd-build-logs
+          name: amanda-the-adventurer-build-logs
           path: |
-            ${{ runner.temp }}/donkeykongcountryreturnshd/*_build/logs/**
-            ${{ runner.temp }}/donkeykongcountryreturnshd/*_build/profile/**
+            ${{ runner.temp }}/amandatheadventurer/*_build/logs/**
+            ${{ runner.temp }}/amandatheadventurer/*_build/profile/**
           if-no-files-found: warn
           retention-days: 7
 
