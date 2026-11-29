@@ -1,10 +1,10 @@
-name: "Amanda the Adventurer 2 - IPA (No-BC)"
+name: "Amanda the Adventurer 3 - IPA (No-BC)"
 
 "on":
   workflow_dispatch:
     inputs:
       drive_folder_id:
-        description: "Google Drive folder ID holding the Amanda the Adventurer 2 base-game NSP"
+        description: "Google Drive folder ID holding the Amanda the Adventurer 3 base-game NSP"
         required: true
       output_folder_id:
         description: "Drive folder ID to put the finished IPA in (empty = the same folder as the game files)"
@@ -63,7 +63,7 @@ jobs:
           PROD_KEYS: ${{ secrets.PROD_KEYS }}
         run: |
           set -euo pipefail
-          GAME_DIR="$RUNNER_TEMP/amandatheadventurer2"
+          GAME_DIR="$RUNNER_TEMP/amandatheadventurer3"
           mkdir -p "$GAME_DIR"
 
           for name in GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET GOOGLE_REFRESH_TOKEN FOLDER_ID PROD_KEYS; do
@@ -109,42 +109,24 @@ jobs:
               if not next_page:
                   break
               params["pageToken"] = next_page
-          # Only the base-game NSP is selected. Update packages, DLC, and all
-          # other files in the Drive folder are ignored.
+          # Select only the exact base-game filename supplied by the user.
+          # Any update, DLC, or unrelated NSP in the folder is deliberately ignored.
+          exact_base_name = "Amanda the Adventurer 3 Switch NSP Base Game.nsp"
           nsps = [f for f in files if f["name"].lower().endswith(GAME_EXT)]
           print("Folder holds %d file(s), %d NSP file(s)" % (len(files), len(nsps)), flush=True)
-          if not nsps:
-              raise SystemExit("No .nsp files found in that Drive folder")
-
-          import re
-
-          def is_amanda2_base_game(filename):
-              # Drive's filename is descriptive and does not include a title ID.
-              # Require both the exact game name and an explicit Base Game label.
-              normalized = re.sub(r"[^a-z0-9]+", " ", filename.lower()).strip()
-              has_game_name = "amanda the adventurer 2" in normalized
-              has_base_label = re.search(r"\bbase(?: game)?\b", normalized) is not None
-              is_update_or_dlc = re.search(
-                  r"\b(update|patch|dlc|add on|addon)\b", normalized
-              ) is not None
-              return has_game_name and has_base_label and not is_update_or_dlc
-
-          base_files = [f for f in nsps if is_amanda2_base_game(f["name"])]
+          base_files = [f for f in nsps if f["name"] == exact_base_name]
 
           if len(base_files) != 1:
               available = ", ".join(f["name"] for f in nsps) or "none"
-              matched = ", ".join(f["name"] for f in base_files) or "none"
               raise SystemExit(
-                  "Expected exactly one Amanda the Adventurer 2 NSP explicitly "
-                  "labelled Base Game. "
-                  f"Found {len(base_files)} matching file(s): {matched}. "
-                  f"NSP file(s) in folder: {available}"
+                  f"Expected exactly one NSP named {exact_base_name!r}; "
+                  f"found {len(base_files)}. NSP file(s) in folder: {available}"
               )
 
           selected_files = [base_files[0]]
-          print("Verified exactly one Amanda the Adventurer 2 base-game NSP:", flush=True)
+          print("Verified exact Amanda the Adventurer 3 base-game NSP:", flush=True)
           print("  " + selected_files[0]["name"], flush=True)
-          print("Update and DLC NSPs will not be downloaded.", flush=True)
+          print("No update or DLC NSP will be downloaded.", flush=True)
 
           def download(f, dest):
               md5 = hashlib.md5()
@@ -187,20 +169,22 @@ jobs:
           ls -lh "$GAME_DIR"
           df -h /
 
-      - name: "Build unsigned Amanda the Adventurer 2 IPA"
+      - name: "Build unsigned Amanda the Adventurer 3 IPA"
         working-directory: nxnative
         env:
           DM_NO_BC_ASTC: all
         run: |
           set -euo pipefail
-          BUILD_LOG="$RUNNER_TEMP/amandatheadventurer2-build.log"
+          BUILD_LOG="$RUNNER_TEMP/amandatheadventurer3-build.log"
           "$RUNNER_TEMP/nx-venv/bin/python" scripts/build_ipa_from_nsp.py \
-            "$RUNNER_TEMP/amandatheadventurer2" \
+            "$RUNNER_TEMP/amandatheadventurer3" \
             -k "$RUNNER_TEMP/prod.keys" \
             --allow-other-metal \
+            --package v0 \
+            --app-name "Amanda the Adventurer 3" \
             --romfs separate \
             --keep-extracted \
-            -o "$RUNNER_TEMP/AMANDA-THE-ADVENTURER-2.ipa" 2>&1 | tee "$BUILD_LOG"
+            -o "$RUNNER_TEMP/AMANDA-THE-ADVENTURER-3.ipa" 2>&1 | tee "$BUILD_LOG"
 
           python3 - "$BUILD_LOG" "$GITHUB_ENV" <<'PY'
           import os
@@ -234,7 +218,7 @@ jobs:
           GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
           OUTPUT_FOLDER_ID: ${{ inputs.output_folder_id }}
           DRIVE_FOLDER_ID: ${{ inputs.drive_folder_id }}
-          IPA: ${{ runner.temp }}/AMANDA-THE-ADVENTURER-2.ipa
+          IPA: ${{ runner.temp }}/AMANDA-THE-ADVENTURER-3.ipa
           ROMFS_IMAGE: ${{ env.ROMFS_IMAGE }}
         run: |
           set -euo pipefail
@@ -353,7 +337,7 @@ jobs:
                   raise RuntimeError(f"Drive upload for {remote_name} ended without a completed response")
               print(f"Drive upload complete: {remote_name} (file ID: {result.get('id', 'unknown')})", flush=True)
 
-          upload_file(os.environ["IPA"], "AMANDA-THE-ADVENTURER-2.ipa")
+          upload_file(os.environ["IPA"], "AMANDA-THE-ADVENTURER-3.ipa")
           upload_file(os.environ["ROMFS_IMAGE"], "RomFS.img")
           PY
 
@@ -361,10 +345,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: amanda-the-adventurer-2-build-logs
+          name: amanda-the-adventurer-3-build-logs
           path: |
-            ${{ runner.temp }}/amandatheadventurer2/*_build/logs/**
-            ${{ runner.temp }}/amandatheadventurer2/*_build/profile/**
+            ${{ runner.temp }}/amandatheadventurer3/*_build/logs/**
+            ${{ runner.temp }}/amandatheadventurer3/*_build/profile/**
           if-no-files-found: warn
           retention-days: 7
 
