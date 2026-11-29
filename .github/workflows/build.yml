@@ -6,7 +6,7 @@ name: "Amanda the Adventurer - IPA (No-BC)"
       drive_folder_id:
         description: "Google Drive folder ID holding only the Amanda the Adventurer base-game NSP and update NSP"
         required: true
-        default: ""
+        default: "1sft09xnHyuulrHua2c--XbDgzVpT7SPe"
       output_folder_id:
         description: "Drive folder ID to put the finished IPA in (empty = the same folder as the game files)"
         required: false
@@ -119,9 +119,14 @@ jobs:
               raise SystemExit("No .nsp files found in that Drive folder")
 
           base_title_id = "010066401c466000"
-          update_title_id = "010066401c466800"
           base_files = [f for f in nsps if base_title_id in f["name"].lower()]
-          update_files = [f for f in nsps if update_title_id in f["name"].lower()]
+          # This update is named by its displayed version, not by title ID.
+          update_files = [
+              f for f in nsps
+              if "amanda the adventurer" in f["name"].lower()
+              and "update" in f["name"].lower()
+              and "v196608" in f["name"].lower()
+          ]
 
           if len(base_files) != 1:
               names = ", ".join(f["name"] for f in base_files) or "none"
@@ -133,7 +138,8 @@ jobs:
               names = ", ".join(f["name"] for f in update_files) or "none"
               raise SystemExit(
                   "Expected exactly one Amanda the Adventurer update NSP "
-                  f"({update_title_id.upper()}), found {len(update_files)}: {names}"
+                  "(filename containing 'Amanda the Adventurer', 'Update', and 'v196608'), "
+                  f"found {len(update_files)}: {names}"
               )
 
           selected_files = [base_files[0], update_files[0]]
