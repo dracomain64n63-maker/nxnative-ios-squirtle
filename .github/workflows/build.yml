@@ -116,20 +116,35 @@ jobs:
           if not nsps:
               raise SystemExit("No .nsp files found in that Drive folder")
 
-          base_title_id = "01000f2022d8a000"
-          base_files = [f for f in nsps if base_title_id in f["name"].lower()]
+          import re
+
+          def is_amanda2_base_game(filename):
+              # Drive's filename is descriptive and does not include a title ID.
+              # Require both the exact game name and an explicit Base Game label.
+              normalized = re.sub(r"[^a-z0-9]+", " ", filename.lower()).strip()
+              has_game_name = "amanda the adventurer 2" in normalized
+              has_base_label = re.search(r"\bbase(?: game)?\b", normalized) is not None
+              is_update_or_dlc = re.search(
+                  r"\b(update|patch|dlc|add on|addon)\b", normalized
+              ) is not None
+              return has_game_name and has_base_label and not is_update_or_dlc
+
+          base_files = [f for f in nsps if is_amanda2_base_game(f["name"])]
 
           if len(base_files) != 1:
-              names = ", ".join(f["name"] for f in base_files) or "none"
+              available = ", ".join(f["name"] for f in nsps) or "none"
+              matched = ", ".join(f["name"] for f in base_files) or "none"
               raise SystemExit(
-                  "Expected exactly one Amanda the Adventurer 2 base NSP "
-                  f"({base_title_id.upper()}), found {len(base_files)}: {names}"
+                  "Expected exactly one Amanda the Adventurer 2 NSP explicitly "
+                  "labelled Base Game. "
+                  f"Found {len(base_files)} matching file(s): {matched}. "
+                  f"NSP file(s) in folder: {available}"
               )
 
           selected_files = [base_files[0]]
-          print("Verified exactly one required package (base game):", flush=True)
+          print("Verified exactly one Amanda the Adventurer 2 base-game NSP:", flush=True)
           print("  " + selected_files[0]["name"], flush=True)
-          print("Only the base-game NSP will be downloaded; updates and DLC are ignored.", flush=True)
+          print("Update and DLC NSPs will not be downloaded.", flush=True)
 
           def download(f, dest):
               md5 = hashlib.md5()
