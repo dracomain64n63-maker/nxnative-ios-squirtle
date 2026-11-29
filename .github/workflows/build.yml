@@ -1,10 +1,14 @@
-name: Build Another Crab's Treasure IPA
+name: NxNative - Another Crab's Treasure IPA
 
 on:
   workflow_dispatch:
     inputs:
+      google_drive_folder_id:
+        description: "Google Drive folder ID containing the base game, updates, and DLC"
+        required: true
+        type: string
       device:
-        description: "Choose the device texture-support path"
+        description: "Texture support / target-device path"
         required: true
         type: choice
         default: "iPhone 15 or older (BC fallback)"
@@ -17,304 +21,459 @@ permissions:
 
 jobs:
   build:
-    name: Build Another Crab's Treasure
     runs-on: xcode-27
     timeout-minutes: 360
 
-    defaults:
-      run:
-        shell: bash
-        working-directory: nxnative
-
     steps:
-      - name: Check out BC-texture fallback source
-        if: inputs.device == 'iPhone 15 or older (BC fallback)'
+      - name: Checkout NxNative with BC texture fallback
+        if: ${{ inputs.device == 'iPhone 15 or older (BC fallback)' }}
         uses: actions/checkout@v4
         with:
           repository: mianmuhammadse/nxnative-nobc
           ref: 028643e7ca84a5b67d69db01db647728c4dd0096
           path: nxnative
-          fetch-depth: 1
 
-      - name: Check out standard nxnative source
-        if: inputs.device == 'iPhone 15 Pro/Pro Max or newer (standard)'
+      - name: Checkout standard NxNative
+        if: ${{ inputs.device == 'iPhone 15 Pro/Pro Max or newer (standard)' }}
         uses: actions/checkout@v4
         with:
           repository: seedds/nxnative
           ref: e693bb8993ba4ee081d662b720227b12587cfbf0
           path: nxnative
-          fetch-depth: 1
 
-      - name: Set up Python 3.13
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.13"
 
-      - name: Select Xcode 27.2 and install build dependencies
+      - name: Select Xcode 27.2 and install build tools
+        shell: bash
         run: |
           set -euo pipefail
 
-          XCODE_APP="/Applications/Xcode_27.2.app"
-          if [[ ! -d "$XCODE_APP" ]]; then
-            echo "::error::Xcode 27.2 is missing from this GitHub runner image."
+          XCODE_DEVELOPER="/Applications/Xcode_27.2.app/Contents/Developer"
+          if [[ ! -d "$XCODE_DEVELOPER" ]]; then
+            echo "::error::Xcode 27.2 was not found on this runner. NxNative's current shader toolchain requires Xcode 27.2."
             exit 1
           fi
 
-          sudo xcode-select --switch "$XCODE_APP"
-          echo "DEVELOPER_DIR=$XCODE_APP/Contents/Developer" >> "$GITHUB_ENV"
-
-          XCODE_VERSION="$(xcodebuild -version | awk '/^Xcode / { print $2; exit }')"
-          echo "Selected Xcode: ${XCODE_VERSION:-unknown}"
-          if [[ "$XCODE_VERSION" != "27.2" ]]; then
-            echo "::error::nxnative requires Xcode 27.2; detected ${XCODE_VERSION:-unknown}."
+          sudo xcode-select -s "$XCODE_DEVELOPER"
+          xcodebuild -version
+          xcodebuild -version | grep -q "Xcode 27.2" || {
+            echo "::error::The selected Xcode version is not 27.2."
             exit 1
-          fi
+          }
 
-          # Remove unused Xcode versions from the runner to free build storage.
+          # Keep the required Xcode 27.2; remove unused preinstalled toolchains
+          # and SDKs to make room for the game and NxNative's intermediate files.
           sudo rm -rf /Applications/Xcode_27.1.app /Applications/Xcode_27.app
+          rm -rf "$HOME/Library/Android/sdk" "$HOME/.dotnet" \
+            "$HOME/Library/Developer/Xcode/DerivedData"
+          df -h /
 
           xcodebuild -downloadComponent MetalToolchain
-          xcrun --sdk iphoneos --show-sdk-version
-
           brew install xcodegen zstd glslang unar
 
           python -m pip install --upgrade pip
           python -m pip install \
-            gdown \
             lz4 \
             "capstone>=5,<6" \
             fonttools \
             nsz \
             zbic \
-            "backports.zstd; python_version < '3.14'"
+            backports.zstd
 
-      - name: Download Google Drive game folder and prod.keys
+      - name: Download base game, updates, and DLC from the supplied Drive folder
         env:
-          # Accept the earlier Game_URL secret name or the clearer GAME_FOLDER_ID name.
-          GAME_FOLDER_ID: ${{ secrets.GAME_FOLDER_ID || secrets.Game_URL || secrets.GAME_URL }}
+          GOOGLE_DRIVE_FOLDER_ID: ${{ inputs.google_drive_folder_id }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_SECRET_ID || secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
           PROD_KEYS_VALUE: ${{ secrets.PROD_KEYS }}
+        shell: bash
         run: |
           set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nxnative"
 
-          INPUT_DIR="$RUNNER_TEMP/AnotherCrabsTreasure-inputs"
-          GAME_DOWNLOAD_DIR="$INPUT_DIR/game-folder"
-          mkdir -p "$GAME_DOWNLOAD_DIR"
+          python - <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          import shutil
+          import time
+          from pathlib import Path
+          from urllib.error import HTTPError, URLError
+          from urllib.parse import urlencode, urlparse, parse_qs
+          from urllib.request import Request, urlopen
 
-          if [[ -z "${GAME_FOLDER_ID:-}" ]]; then
-            echo "::error::The GAME_FOLDER_ID GitHub Actions secret is missing."
-            exit 1
-          fi
-          if [[ -z "${PROD_KEYS_VALUE:-}" ]]; then
-            echo "::error::The PROD_KEYS GitHub Actions secret is missing."
-            exit 1
-          fi
+          ROOT = Path(os.environ["RUNNER_TEMP"])
+          DOWNLOADS = ROOT / "DriveDownloads"
+          GAME_DIR = ROOT / "GameFiles"
+          WORK = ROOT / "nxnative"
+          DOWNLOADS.mkdir(parents=True, exist_ok=True)
+          GAME_DIR.mkdir(parents=True, exist_ok=True)
 
-          # Accept either the raw Google Drive folder ID or its folder URL.
-          if [[ "$GAME_FOLDER_ID" == https://drive.google.com/drive/folders/* ]]; then
-            GAME_FOLDER_URL="$GAME_FOLDER_ID"
-          elif [[ "$GAME_FOLDER_ID" =~ ^[A-Za-z0-9_-]+$ ]]; then
-            GAME_FOLDER_URL="https://drive.google.com/drive/folders/$GAME_FOLDER_ID"
-          else
-            echo "::error::GAME_FOLDER_ID must be a Google Drive folder ID or folder URL."
-            exit 1
-          fi
+          def fail(message):
+              raise SystemExit(message)
 
-          echo "Downloading the shared Google Drive folder..."
-          gdown --quiet --continue --retries 3 "$GAME_FOLDER_URL" --output "$GAME_DOWNLOAD_DIR"
+          client_id = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
+          client_secret = os.environ.get("GOOGLE_CLIENT_SECRET", "").strip()
+          refresh_token = os.environ.get("GOOGLE_REFRESH_TOKEN", "").strip()
+          folder_value = os.environ.get("GOOGLE_DRIVE_FOLDER_ID", "").strip()
+          prod_keys_value = os.environ.get("PROD_KEYS_VALUE", "")
 
-          # PROD_KEYS may contain either a Google Drive file URL or a file ID.
-          if [[ "$PROD_KEYS_VALUE" == http://* || "$PROD_KEYS_VALUE" == https://* ]]; then
-            PROD_KEYS_URL="$PROD_KEYS_VALUE"
-          elif [[ "$PROD_KEYS_VALUE" =~ ^[A-Za-z0-9_-]+$ ]]; then
-            PROD_KEYS_URL="https://drive.google.com/uc?id=$PROD_KEYS_VALUE"
-          else
-            echo "::error::PROD_KEYS must contain a Google Drive file ID or file URL."
-            exit 1
-          fi
+          if not all((client_id, client_secret, refresh_token)):
+              fail("Missing one or more Google OAuth secrets: GOOGLE_CLIENT_ID, GOOGLE_SECRET_ID (or GOOGLE_CLIENT_SECRET), GOOGLE_REFRESH_TOKEN.")
+          if not folder_value:
+              fail("Enter the Google Drive folder ID in the Run workflow form.")
 
-          echo "Downloading the prod.keys file..."
-          gdown --quiet --continue --retries 3 "$PROD_KEYS_URL" --output "$INPUT_DIR/prod.keys"
+          def extract_id(value, is_folder=False):
+              value = value.strip()
+              parsed = urlparse(value)
+              if parsed.netloc.lower().endswith("google.com"):
+                  match = re.search(r"/(?:folders|file/d)/([^/?]+)", parsed.path)
+                  if match:
+                      return match.group(1)
+                  query_id = parse_qs(parsed.query).get("id")
+                  if query_id:
+                      return query_id[0]
+              if re.fullmatch(r"[-A-Za-z0-9_]{10,}", value):
+                  return value
+              label = "folder" if is_folder else "file"
+              fail(f"The Google Drive {label} input must be a folder/file ID or a Google Drive link.")
 
-          if [[ ! -s "$INPUT_DIR/prod.keys" ]]; then
-            echo "::error::Google Drive did not provide a non-empty prod.keys file."
-            exit 1
-          fi
-          chmod 600 "$INPUT_DIR/prod.keys"
-          echo "Game folder and prod.keys downloaded successfully."
+          folder_id = extract_id(folder_value, is_folder=True)
 
-      - name: Prepare base game, updates, and DLC for nxnative
+          def open_with_retry(request, timeout=300):
+              last_error = None
+              for attempt in range(5):
+                  try:
+                      return urlopen(request, timeout=timeout)
+                  except HTTPError as exc:
+                      body = exc.read().decode("utf-8", errors="replace")
+                      if exc.code not in (429, 500, 502, 503, 504):
+                          fail(f"Google Drive API returned HTTP {exc.code}: {body[:1200]}")
+                      last_error = f"HTTP {exc.code}: {body[:300]}"
+                  except (URLError, TimeoutError) as exc:
+                      last_error = str(exc)
+                  time.sleep(min(2 ** attempt, 16))
+              fail(f"Google Drive request failed after retries: {last_error}")
+
+          token_request = Request(
+              "https://oauth2.googleapis.com/token",
+              data=urlencode({
+                  "client_id": client_id,
+                  "client_secret": client_secret,
+                  "refresh_token": refresh_token,
+                  "grant_type": "refresh_token",
+              }).encode("utf-8"),
+              headers={"Content-Type": "application/x-www-form-urlencoded"},
+              method="POST",
+          )
+          with open_with_retry(token_request, timeout=60) as response:
+              token_data = json.load(response)
+          access_token = token_data.get("access_token")
+          if not access_token:
+              fail("Google did not return an access token. Check the OAuth client ID, secret, and refresh token.")
+
+          api_root = "https://www.googleapis.com/drive/v3"
+          auth_headers = {"Authorization": f"Bearer {access_token}"}
+
+          def api_json(path, params=None):
+              query = "?" + urlencode(params or {}) if params else ""
+              request = Request(api_root + path + query, headers=auth_headers)
+              with open_with_retry(request) as response:
+                  return json.load(response)
+
+          def download_file(file_id, target):
+              target.parent.mkdir(parents=True, exist_ok=True)
+              params = urlencode({"alt": "media", "supportsAllDrives": "true"})
+              request = Request(f"{api_root}/files/{file_id}?{params}", headers=auth_headers)
+              temporary = target.with_name(target.name + ".partial")
+              try:
+                  with open_with_retry(request, timeout=900) as response, temporary.open("wb") as output:
+                      shutil.copyfileobj(response, output, length=8 * 1024 * 1024)
+                  if not temporary.is_file() or temporary.stat().st_size == 0:
+                      fail(f"Google Drive returned an empty download for {target.name}.")
+                  temporary.replace(target)
+              finally:
+                  temporary.unlink(missing_ok=True)
+              print(f"Downloaded {target.name} ({target.stat().st_size:,} bytes)")
+
+          folder_meta = api_json(
+              f"/files/{folder_id}",
+              {"fields": "id,name,mimeType", "supportsAllDrives": "true"},
+          )
+          folder_type = "application/vnd.google-apps.folder"
+          if folder_meta.get("mimeType") != folder_type:
+              fail("The supplied Google Drive ID does not point to a folder.")
+          print(f"Reading Drive folder: {folder_meta.get('name', folder_id)}")
+
+          package_suffixes = (".nsp", ".xci", ".nsz", ".xcz", ".nup")
+          archive_suffixes = (".zip", ".rar", ".7z", ".tar", ".tgz", ".tar.gz")
+          candidates = package_suffixes + archive_suffixes
+          visited_folders = set()
+          downloaded_file_ids = set()
+          total_files = [0]
+
+          def safe_name(name):
+              name = name.replace("/", "_").replace("\\", "_")
+              name = re.sub(r"[\x00-\x1f]", "_", name).strip(" .")
+              return name or "unnamed-file"
+
+          def list_children(parent_id):
+              page_token = None
+              while True:
+                  params = {
+                      "q": f"'{parent_id}' in parents and trashed = false",
+                      "pageSize": 1000,
+                      "corpora": "allDrives",
+                      "includeItemsFromAllDrives": "true",
+                      "supportsAllDrives": "true",
+                      "fields": "nextPageToken,files(id,name,mimeType,shortcutDetails(targetId,targetMimeType))",
+                  }
+                  if page_token:
+                      params["pageToken"] = page_token
+                  page = api_json("/files", params)
+                  for item in page.get("files", []):
+                      yield item
+                  page_token = page.get("nextPageToken")
+                  if not page_token:
+                      break
+
+          def walk_folder(parent_id, relative=Path()):
+              if parent_id in visited_folders:
+                  return
+              visited_folders.add(parent_id)
+              for item in list_children(parent_id):
+                  name = safe_name(item.get("name", "unnamed-file"))
+                  mime = item.get("mimeType", "")
+                  item_id = item.get("id", "")
+                  if mime == folder_type:
+                      walk_folder(item_id, relative / name)
+                      continue
+                  if mime == "application/vnd.google-apps.shortcut":
+                      details = item.get("shortcutDetails", {})
+                      target_id = details.get("targetId")
+                      target_mime = details.get("targetMimeType", "")
+                      if not target_id:
+                          print(f"Skipping broken shortcut: {name}")
+                          continue
+                      if target_mime == folder_type:
+                          walk_folder(target_id, relative / name)
+                          continue
+                      item_id = target_id
+                  lower_name = name.lower()
+                  if not any(lower_name.endswith(ext) for ext in candidates):
+                      print(f"Skipping non-game file: {name}")
+                      continue
+                  if item_id in downloaded_file_ids:
+                      continue
+                  downloaded_file_ids.add(item_id)
+                  target = DOWNLOADS / relative / name
+                  if target.exists():
+                      target = target.with_name(f"{target.stem}_{item_id[:8]}{target.suffix}")
+                  download_file(item_id, target)
+                  total_files[0] += 1
+
+          walk_folder(folder_id)
+          if total_files[0] == 0:
+              fail("No supported game packages or archives were found in the Drive folder. Expected NSP, XCI, NSZ, XCZ, NUP, ZIP, RAR, or 7Z files.")
+          print(f"Downloaded {total_files[0]} candidate file(s) from the Drive folder.")
+
+          # PROD_KEYS may contain the actual file text, a base64: value, or a Drive file ID/link.
+          if not prod_keys_value.strip():
+              fail("The PROD_KEYS secret is empty.")
+          key_id = None
+          try:
+              key_id = extract_id(prod_keys_value)
+          except SystemExit:
+              key_id = None
+          keys_path = WORK / "prod.keys"
+          if key_id:
+              download_file(key_id, keys_path)
+          elif prod_keys_value.startswith("base64:"):
+              try:
+                  keys_path.write_bytes(base64.b64decode(prod_keys_value[7:], validate=True))
+              except Exception as exc:
+                  fail(f"PROD_KEYS has an invalid base64: value: {exc}")
+          else:
+              keys_path.write_text(prod_keys_value, encoding="utf-8")
+          if not keys_path.is_file() or keys_path.stat().st_size == 0:
+              fail("The PROD_KEYS secret did not produce a non-empty prod.keys file.")
+          keys_path.chmod(0o600)
+          print("prod.keys is ready; key contents are not displayed.")
+          PY
+
+      - name: Prepare base game, update, and DLC packages
+        shell: bash
         run: |
           set -euo pipefail
+          RAW_DIR="$RUNNER_TEMP/DriveDownloads"
+          GAME_DIR="$RUNNER_TEMP/GameFiles"
+          EXTRACT_DIR="$RUNNER_TEMP/DriveExtracted"
+          mkdir -p "$GAME_DIR" "$EXTRACT_DIR"
 
-          INPUT_DIR="$RUNNER_TEMP/AnotherCrabsTreasure-inputs"
-          DOWNLOAD_DIR="$INPUT_DIR/game-folder"
-          GAME_DIR="$RUNNER_TEMP/AnotherCrabsTreasure-packages"
-          mkdir -p "$GAME_DIR"
-
-          python - "$DOWNLOAD_DIR" "$GAME_DIR" <<'PY'
+          python - "$RAW_DIR" "$GAME_DIR" "$EXTRACT_DIR" <<'PY'
+          import hashlib
           import shutil
           import subprocess
           import sys
           from pathlib import Path
 
-          download_dir = Path(sys.argv[1])
+          raw = Path(sys.argv[1])
           game_dir = Path(sys.argv[2])
-          archive_suffixes = {
-              ".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz2", ".xz"
-          }
-          queue = [path for path in download_dir.rglob("*") if path.is_file()]
-          package_count = 0
-          archive_count = 0
+          extract_root = Path(sys.argv[3])
+          package_suffixes = (".nsp", ".xci", ".nsz", ".xcz", ".nup")
+          archive_suffixes = (".zip", ".rar", ".7z", ".tar", ".tgz", ".tar.gz")
 
-          def package_extension(path: Path) -> str | None:
-              try:
-                  with path.open("rb") as stream:
-                      header = stream.read(0x104)
-              except OSError as exc:
-                  raise SystemExit(f"Could not read downloaded file {path.name}: {exc}")
+          def is_archive(path):
+              name = path.name.lower()
+              return any(name.endswith(suffix) for suffix in archive_suffixes)
 
-              # NSP/NSZ use PFS0; XCI/XCZ have HEAD at offset 0x100.
-              suffix = path.suffix.lower()
-              if header[:4] == b"PFS0":
-                  return suffix if suffix in {".nsp", ".nsz"} else ".nsp"
-              if len(header) >= 0x104 and header[0x100:0x104] == b"HEAD":
-                  return suffix if suffix in {".xci", ".xcz"} else ".xci"
-              return None
+          def safe_target_name(path, index):
+              name = path.name
+              target = game_dir / name
+              if target.exists():
+                  parent = "_".join(path.parent.parts[-2:]) or "nested"
+                  target = game_dir / f"{parent}_{name}"
+              if target.exists():
+                  target = game_dir / f"{index:04d}_{name}"
+              return target
 
+          queue = list(raw.rglob("*"))
+          extracted_archives = set()
+          archive_index = 0
           while queue:
-              source = queue.pop(0)
-              if not source.is_file() or source.name == ".DS_Store":
+              path = queue.pop(0)
+              if not path.is_file() or not is_archive(path):
                   continue
-
-              extension = package_extension(source)
-              if extension:
-                  package_count += 1
-                  destination = game_dir / f"{package_count:03d}_{source.stem}{extension}"
-                  shutil.copy2(source, destination)
-                  print(
-                      f"Prepared package {package_count}: {source.name} "
-                      f"({source.stat().st_size:,} bytes)"
-                  )
+              marker = str(path.resolve())
+              if marker in extracted_archives:
                   continue
-
-              # Extract common archive formats from the shared Drive folder too.
-              suffix = source.suffix.lower()
-              is_archive = suffix in archive_suffixes or source.name.lower().endswith(".tar.gz")
-              if not is_archive:
-                  continue
-
-              archive_count += 1
-              extract_dir = download_dir / f"_extracted_archive_{archive_count:03d}"
-              extract_dir.mkdir(parents=True, exist_ok=True)
-              print(f"Extracting archive: {source.name}")
+              extracted_archives.add(marker)
+              archive_index += 1
+              digest = hashlib.sha1(marker.encode("utf-8")).hexdigest()[:10]
+              destination = extract_root / f"archive_{archive_index}_{digest}"
+              destination.mkdir(parents=True, exist_ok=True)
+              print(f"Extracting archive: {path.name}")
               result = subprocess.run(
-                  ["unar", "-q", "-o", str(extract_dir), str(source)],
+                  ["unar", "-o", str(destination), str(path)],
                   text=True,
-                  capture_output=True,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT,
               )
               if result.returncode != 0:
-                  detail = (
-                      result.stderr or result.stdout or "No extractor details returned."
-                  ).strip()
-                  raise SystemExit(f"Could not extract {source.name}: {detail}")
-              queue.extend(path for path in extract_dir.rglob("*") if path.is_file())
+                  print(result.stdout[-4000:])
+                  raise SystemExit(f"Could not extract archive: {path.name}")
+              queue.extend(destination.rglob("*"))
 
-          if package_count == 0:
-              raise SystemExit(
-                  "No valid NSP, XCI, NSZ, or XCZ package was found in the Google Drive "
-                  "folder or its archives. Put the base game, updates, and DLC packages "
-                  "inside that folder."
-              )
+          candidates = []
+          for root in (raw, extract_root):
+              for path in root.rglob("*"):
+                  if path.is_file() and any(path.name.lower().endswith(s) for s in package_suffixes):
+                      candidates.append(path)
 
-          keys_file = Path(sys.argv[1]).parent / "prod.keys"
-          if not keys_file.is_file() or keys_file.stat().st_size == 0:
-              raise SystemExit("The downloaded prod.keys file is missing or empty.")
+          if not candidates:
+              raise SystemExit("No NSP, XCI, NSZ, XCZ, or NUP package was found after extracting the Drive folder contents.")
 
-          print(f"\nPrepared {package_count} game/update/DLC package file(s) for nxnative.")
-          print("All detected packages are placed together in one nxnative game folder.")
+          copied = []
+          for index, source in enumerate(sorted(candidates), start=1):
+              if source.suffix.lower() != ".nup":
+                  with source.open("rb") as stream:
+                      header = stream.read(0x104)
+                  is_pfs0 = header[:4] == b"PFS0"
+                  is_xci = header[0x100:0x104] == b"HEAD"
+                  if not (is_pfs0 or is_xci):
+                      raise SystemExit(f"Package header check failed for {source.name}; it does not look like a valid NSP/NSZ or XCI/XCZ file.")
+              target = safe_target_name(source, index)
+              shutil.move(str(source), str(target))
+              copied.append(target)
+
+          shutil.rmtree(raw, ignore_errors=True)
+          shutil.rmtree(extract_root, ignore_errors=True)
+
+          print("Prepared game packages:")
+          for path in copied:
+              print(f"  {path.name} ({path.stat().st_size:,} bytes)")
           PY
 
-      - name: Check available disk space
+      - name: Build unsigned IPA
+        working-directory: nxnative
+        shell: bash
         run: |
           set -euo pipefail
+          GAME_DIR="$RUNNER_TEMP/GameFiles"
+          KEYS_FILE="$RUNNER_TEMP/nxnative/prod.keys"
+          OUTPUT="$RUNNER_TEMP/Another-Crabs-Treasure.ipa"
 
-          GAME_DIR="$RUNNER_TEMP/AnotherCrabsTreasure-packages"
-          python - "$GAME_DIR" "$RUNNER_TEMP" <<'PY'
+          if [[ ! -d "$GAME_DIR" ]] || ! find "$GAME_DIR" -maxdepth 1 -type f \( -iname '*.nsp' -o -iname '*.xci' -o -iname '*.nsz' -o -iname '*.xcz' -o -iname '*.nup' \) -print -quit | grep -q .; then
+            echo "::error::The prepared game folder does not contain a supported NxNative package."
+            exit 1
+          fi
+          if [[ ! -s "$KEYS_FILE" ]]; then
+            echo "::error::The prod.keys file is missing or empty."
+            exit 1
+          fi
+
+          python - "$GAME_DIR" <<'PY'
           import shutil
           import sys
           from pathlib import Path
 
           game_dir = Path(sys.argv[1])
-          runner_temp = Path(sys.argv[2])
           package_bytes = sum(p.stat().st_size for p in game_dir.iterdir() if p.is_file())
-          free_bytes = shutil.disk_usage(runner_temp).free
-          required_bytes = (2 * package_bytes) + (10 * 1024**3)
-
-          print(f"Total game/update/DLC package size: {package_bytes / 1024**3:.2f} GiB")
-          print(f"Free runner space: {free_bytes / 1024**3:.2f} GiB")
-          print(f"nxnative first-build estimate: {required_bytes / 1024**3:.2f} GiB")
-
-          if free_bytes < required_bytes:
+          free_bytes = shutil.disk_usage(game_dir).free
+          minimum_free = package_bytes + 10 * 1024**3
+          print(f"Game package data: {package_bytes / 1024**3:.2f} GiB")
+          print(f"Free disk space: {free_bytes / 1024**3:.2f} GiB")
+          print(f"Estimated minimum remaining space: {minimum_free / 1024**3:.2f} GiB")
+          if free_bytes < minimum_free:
               raise SystemExit(
-                  "Insufficient free storage for this first build. nxnative estimates "
-                  "about twice the package size plus 10 GiB. The build was stopped "
-                  "before compilation to avoid a predictable disk-space failure."
+                  "Not enough free disk space for this NxNative first build. "
+                  "The runner needs approximately one more game-data size plus 10 GiB free."
               )
           PY
 
-      - name: Build unsigned Another Crab's Treasure IPA
-        env:
-          DM_NO_BC_ASTC: ${{ inputs.device == 'iPhone 15 or older (BC fallback)' && 'all' || '' }}
-        run: |
-          set -euo pipefail
-
-          INPUT_DIR="$RUNNER_TEMP/AnotherCrabsTreasure-inputs"
-          GAME_DIR="$RUNNER_TEMP/AnotherCrabsTreasure-packages"
-          BUILD_DIR="$RUNNER_TEMP/AnotherCrabsTreasure-build"
-          OUTPUT="$RUNNER_TEMP/AnotherCrabsTreasure.ipa"
-
           python scripts/build_ipa_from_nsp.py \
             "$GAME_DIR" \
-            -k "$INPUT_DIR/prod.keys" \
-            --work-dir "$BUILD_DIR" \
+            -k "$KEYS_FILE" \
             -o "$OUTPUT" \
             --app-name "Another Crab's Treasure"
 
           if [[ ! -s "$OUTPUT" ]]; then
-            echo "::error::nxnative did not create the expected IPA at $OUTPUT."
+            echo "::error::NxNative did not produce an IPA file."
             exit 1
           fi
-
-          echo "IPA created:"
           ls -lh "$OUTPUT"
 
       - name: Upload unsigned IPA
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: Another-Crabs-Treasure-IPA-${{ inputs.device == 'iPhone 15 or older (BC fallback)' && 'BC-Fallback' || 'Standard' }}
-          path: ${{ runner.temp }}/AnotherCrabsTreasure.ipa
+          name: Another-Crabs-Treasure-IPA
+          path: ${{ runner.temp }}/Another-Crabs-Treasure.ipa
           if-no-files-found: error
           retention-days: 7
 
-      - name: Upload build logs and game survey
+      - name: Upload build logs and survey
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: Another-Crabs-Treasure-Build-Logs
           path: |
-            ${{ runner.temp }}/AnotherCrabsTreasure-build/logs/**
-            ${{ runner.temp }}/AnotherCrabsTreasure-packages/*_survey/**
+            ${{ runner.temp }}/GameFiles/*_build/logs/
+            ${{ runner.temp }}/GameFiles/*_survey/
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Remove downloaded game files, keys, and temporary build data
+      - name: Remove temporary game files and keys
         if: always()
-        working-directory: .
+        shell: bash
         run: |
-          set -euo pipefail
           rm -rf \
-            "$RUNNER_TEMP/AnotherCrabsTreasure-inputs" \
-            "$RUNNER_TEMP/AnotherCrabsTreasure-packages" \
-            "$RUNNER_TEMP/AnotherCrabsTreasure-build" \
-            "$RUNNER_TEMP/AnotherCrabsTreasure.ipa"
+            "$RUNNER_TEMP/DriveDownloads" \
+            "$RUNNER_TEMP/DriveExtracted" \
+            "$RUNNER_TEMP/GameFiles" \
+            "$RUNNER_TEMP/nxnative"
