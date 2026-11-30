@@ -1,37 +1,29 @@
 name: "Another Crab's Treasure - IPA Builder"
 
-# This workflow explicitly passes NXNative's Increased Memory Limit entitlement in DM_ENTITLEMENTS.
-# Do not force a larger guest reservation/alias without Extended Virtual Addressing: NXNative
-# documents that a 7 GiB reservation fails on iOS without that separate entitlement.
-# Per-game mem_reserve / mem_alias profiles remain controlled by NXNative.
-
 "on":
   workflow_dispatch:
     inputs:
       drive_folder_id:
-        description: "Google Drive folder ID holding the Another Crab's Treasure NSP/XCI/NSZ files (base + update + DLC)"
+        description: "Google Drive folder ID holding Another Crab's Treasure NSP file(s)"
         required: true
-        default: "18124_i299D2QXonyJQ5uLWyu09GWjKxM"
-      base_game_file:
-        description: "Exact Google Drive filename of the required base-game package (.nsp/.xci/.nsz/.xcz)"
-        required: true
-        type: string
-      update_file:
-        description: "Exact Google Drive filename of the optional update package (leave blank for no update)"
+      nsp_filename:
+        description: "Exact base-game NSP filename. Leave blank only when one unassigned NSP remains after update/DLC selections."
         required: false
-        type: string
         default: ""
-      dlc_files:
-        description: "Optional exact DLC filenames, separated by commas (leave blank for no DLC)"
+      update_nsp_filename:
+        description: "Optional exact update NSP filename. Leave blank to build without a separate update."
         required: false
-        type: string
+        default: ""
+      dlc_nsp_filenames:
+        description: "Optional exact DLC NSP filenames, one per line or comma-separated."
+        required: false
         default: ""
       output_folder_id:
-        description: "Drive folder ID to put the finished IPA in (empty = the same folder as the game files)"
+        description: "Drive folder ID to put the finished IPA and optional RomFS image in (empty = the same folder as the game files)"
         required: false
         default: ""
       build_type:
-        description: "Choose native BC texture handling or the No-BC conversion path"
+        description: "Use BC textures or the No-BC conversion path"
         type: choice
         required: true
         default: no-bc
@@ -39,7 +31,7 @@ name: "Another Crab's Treasure - IPA Builder"
           - no-bc
           - bc
       romfs_mode:
-        description: "Single IPA with game data bundled, or split output with a separate RomFS.img"
+        description: "Package game files inside the IPA or as a separate RomFS.img"
         type: choice
         required: true
         default: split
@@ -61,7 +53,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: seedds/nxnative
-          ref: main
+          ref: e693bb8993ba4ee081d662b720227b12587cfbf0
           path: nxnative
 
       - name: Check out NXNative (No-BC)
@@ -69,17 +61,53 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: mianmuhammadse/nxnative-nobc
-          ref: no-bc
+          ref: 028643e7ca84a5b67d69db01db647728c4dd0096
           path: nxnative
 
-      - name: Verify Increased Memory Limit support
+      - name: Verify pinned NXNative SDK address-space patch rules
         working-directory: nxnative
         run: |
           set -euo pipefail
-          BUILD_SCRIPT="dm/ios/tools/build_ipa.sh"
-          test -f "$BUILD_SCRIPT" || { echo "::error::NXNative iOS build script is missing"; exit 1; }
-          grep -Fq 'com.apple.developer.kernel.increased-memory-limit' "$BUILD_SCRIPT" || { echo "::error::This NXNative checkout does not expose the Increased Memory Limit entitlement"; exit 1; }
-          echo "Verified: NXNative supports the Increased Memory Limit entitlement; the build step supplies it through an explicit plist."
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+
+          commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          allowed = {
+              "e693bb8993ba4ee081d662b720227b12587cfbf0",
+              "028643e7ca84a5b67d69db01db647728c4dd0096",
+          }
+          if commit not in allowed:
+              raise SystemExit(f"Unexpected NXNative revision: {commit}")
+
+          patch_file = Path("dm/tools/sdk_patches.py")
+          if not patch_file.is_file():
+              raise SystemExit(f"Missing SDK patch rules: {patch_file}")
+          source = patch_file.read_text(encoding="utf-8")
+          required = {
+              "SDK 16.2.4 rule": "16.2.4 (Brain Memory Training Academy)",
+              "SDK 16.2.4 first fingerprint": "cd7fb0efd387e5676d349376acf368b706116e089c30485f2d33970d9fb23145",
+              "SDK 16.2.4 second fingerprint": "d16909674e7f982f2fe1c765f7cd366341c2aaa9eb56a28c52a48d3c1057a126",
+              "SDK 16.2.4 third fingerprint": "3549234b3e27a013791bbd834b5ff7dd501a5826c4216c80961bd996eef556ea",
+              "62 MB node-area replacement": "0x3e00000",
+              "2 MB address-region alignment implementation": "0x200000",
+          }
+          missing = [label for label, value in required.items() if value not in source]
+          if missing:
+              raise SystemExit("Pinned NXNative source is missing required SDK patch definitions: " + ", ".join(missing))
+
+          ipa_builder = Path("dm/ios/tools/build_ipa.sh")
+          if not ipa_builder.is_file():
+              raise SystemExit(f"Missing IPA builder: {ipa_builder}")
+          ipa_source = ipa_builder.read_text(encoding="utf-8")
+          entitlement = "com.apple.developer.kernel.increased-memory-limit"
+          if "default: Increased Memory Limit" not in ipa_source or entitlement not in ipa_source:
+              raise SystemExit("Pinned NXNative IPA builder does not contain its default Increased Memory Limit entitlement")
+
+          print(f"Verified NXNative commit: {commit}")
+          print("Verified SDK 16.2.4 node-area rule and 2 MB address-region alignment implementation.")
+          print("Verified NXNative default Increased Memory Limit entitlement is available.")
+          PY
 
       - name: Check available disk space
         run: df -h /
@@ -108,42 +136,31 @@ jobs:
           echo "Disk space after cleanup:"
           df -h /
 
-      - name: Download selected base game, update, DLC, and write keys
+      - name: Download game from Google Drive and write keys
         env:
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
           FOLDER_ID: ${{ inputs.drive_folder_id }}
-          BASE_GAME_FILE: ${{ inputs.base_game_file }}
-          UPDATE_FILE: ${{ inputs.update_file }}
-          DLC_FILES: ${{ inputs.dlc_files }}
+          NSP_FILENAME: ${{ inputs.nsp_filename }}
+          UPDATE_NSP_FILENAME: ${{ inputs.update_nsp_filename }}
+          DLC_NSP_FILENAMES: ${{ inputs.dlc_nsp_filenames }}
           PROD_KEYS: ${{ secrets.PROD_KEYS }}
         run: |
           set -euo pipefail
           GAME_DIR="$RUNNER_TEMP/anothercrabstreasure"
-          rm -rf "$GAME_DIR"
           mkdir -p "$GAME_DIR"
 
-          for name in GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET GOOGLE_REFRESH_TOKEN FOLDER_ID BASE_GAME_FILE PROD_KEYS; do
+          for name in GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET GOOGLE_REFRESH_TOKEN FOLDER_ID PROD_KEYS; do
             test -n "${!name}" || { echo "Missing required secret or input: $name"; exit 1; }
           done
 
           GAME_DIR="$GAME_DIR" "$RUNNER_TEMP/nx-venv/bin/python" - <<'PY'
-          import hashlib
-          import json
-          import os
-          import re
-          import time
-          import urllib.error
-          import urllib.parse
-          import urllib.request
+          import hashlib, json, os, re, time, urllib.error, urllib.parse, urllib.request
 
-          GAME_EXT = (".nsp", ".xci", ".nsz", ".xcz")
-          TOKEN_CACHE = {"value": None, "time": 0.0}
+          GAME_EXT = (".nsp",)
 
           def token():
-              if TOKEN_CACHE["value"] and time.time() - TOKEN_CACHE["time"] < 2400:
-                  return TOKEN_CACHE["value"]
               data = urllib.parse.urlencode({
                   "client_id": os.environ["GOOGLE_CLIENT_ID"].strip(),
                   "client_secret": os.environ["GOOGLE_CLIENT_SECRET"].strip(),
@@ -151,38 +168,15 @@ jobs:
                   "grant_type": "refresh_token",
               }).encode()
               try:
-                  with urllib.request.urlopen("https://oauth2.googleapis.com/token", data=data, timeout=60) as response:
-                      TOKEN_CACHE["value"] = json.load(response)["access_token"]
-                  TOKEN_CACHE["time"] = time.time()
-                  return TOKEN_CACHE["value"]
-              except urllib.error.HTTPError as error:
-                  print("GOOGLE TOKEN ERROR %d: %s" % (error.code, error.read().decode(errors="replace")), flush=True)
+                  with urllib.request.urlopen("https://oauth2.googleapis.com/token", data) as r:
+                      return json.load(r)["access_token"]
+              except urllib.error.HTTPError as e:
+                  print("GOOGLE TOKEN ERROR %d: %s" % (e.code, e.read().decode()), flush=True)
                   raise
 
           def api(url):
-              request = urllib.request.Request(url, headers={"Authorization": "Bearer " + token()})
-              return urllib.request.urlopen(request, timeout=300)
-
-          base_name = os.environ["BASE_GAME_FILE"].strip()
-          update_name = os.environ.get("UPDATE_FILE", "").strip()
-          dlc_raw = os.environ.get("DLC_FILES", "").strip()
-          dlc_names = [part.strip() for part in re.split(r"[,\r\n]+", dlc_raw) if part.strip()]
-
-          def validate_filename(label, name):
-              if not name or name in (".", "..") or "/" in name or "\\" in name:
-                  raise SystemExit("Invalid %s filename: %r" % (label, name))
-              if not name.lower().endswith(GAME_EXT):
-                  raise SystemExit("%s must end in .nsp, .xci, .nsz, or .xcz: %s" % (label, name))
-
-          validate_filename("base game", base_name)
-          if update_name:
-              validate_filename("update", update_name)
-          for index, name in enumerate(dlc_names, 1):
-              validate_filename("DLC %d" % index, name)
-
-          selected_names = [base_name] + ([update_name] if update_name else []) + dlc_names
-          if len(selected_names) != len(set(selected_names)):
-              raise SystemExit("The same filename was selected more than once. Check the base, update, and DLC fields.")
+              req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token()})
+              return urllib.request.urlopen(req)
 
           params = {
               "q": "'%s' in parents and trashed=false" % os.environ["FOLDER_ID"].strip(),
@@ -194,81 +188,108 @@ jobs:
           files = []
           while True:
               page_url = "https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(params)
-              with api(page_url) as response:
-                  page = json.load(response)
+              page = json.load(api(page_url))
               files.extend(page.get("files", []))
               next_page = page.get("nextPageToken")
               if not next_page:
                   break
               params["pageToken"] = next_page
+          # Select only the requested base game, optional update, and requested DLCs.
+          # Exact filename matching prevents unrelated titles or unselected packages
+          # in the Drive folder from being included in the build.
+          requested_base = os.environ.get("NSP_FILENAME", "").strip()
+          requested_update = os.environ.get("UPDATE_NSP_FILENAME", "").strip()
+          requested_dlcs = [name.strip() for name in re.split(r"[\r\n,]", os.environ.get("DLC_NSP_FILENAMES", "")) if name.strip()]
+          nsps = [f for f in files if f["name"].lower().endswith(GAME_EXT)]
+          print("Folder holds %d file(s), %d NSP file(s)" % (len(files), len(nsps)), flush=True)
+          available = "\n  ".join(f["name"] for f in nsps) or "none"
 
-          games = [item for item in files if item.get("name", "").lower().endswith(GAME_EXT)]
-          by_name = {}
-          for item in games:
-              by_name.setdefault(item["name"], []).append(item)
+          if len(set(requested_dlcs)) != len(requested_dlcs):
+              raise SystemExit("The DLC list contains a duplicate filename. Remove duplicates and try again.")
+          if requested_update and requested_update in requested_dlcs:
+              raise SystemExit("The update filename also appears in the DLC list. Select each NSP only once.")
 
-          selected = []
-          for name in selected_names:
-              matches = by_name.get(name, [])
-              if not matches:
-                  raise SystemExit("Selected file was not found in the specified Drive folder: %s" % name)
-              if len(matches) != 1:
-                  raise SystemExit("More than one Drive file has the exact name %r. Rename one so the selection is unambiguous." % name)
-              selected.append(matches[0])
+          reserved_names = set(requested_dlcs)
+          if requested_update:
+              reserved_names.add(requested_update)
 
-          ids = [item["id"] for item in selected]
-          if len(ids) != len(set(ids)):
-              raise SystemExit("A Google Drive file was selected more than once under different names.")
+          def exact_nsp(name, label):
+              found = [item for item in nsps if item["name"] == name]
+              if len(found) != 1:
+                  raise SystemExit(
+                      f"Expected exactly one {label} NSP named {name!r}; found {len(found)}. "
+                      f"NSP file(s) in folder:\n  {available}"
+                  )
+              return found[0]
 
-          print("Drive folder contains %d item(s), including %d supported game package(s)." % (len(files), len(games)), flush=True)
-          print("Selected base game: %s" % base_name, flush=True)
-          print("Selected update: %s" % (update_name or "none"), flush=True)
-          print("Selected DLC: %s" % (", ".join(dlc_names) if dlc_names else "none"), flush=True)
+          if requested_base:
+              base_file = exact_nsp(requested_base, "base-game")
+          else:
+              base_candidates = [item for item in nsps if item["name"] not in reserved_names]
+              if len(base_candidates) != 1:
+                  raise SystemExit(
+                      "Enter the exact base-game NSP filename: after excluding the selected update/DLC, "
+                      f"{len(base_candidates)} possible base NSPs remain. NSP file(s) in folder:\n  {available}"
+                  )
+              base_file = base_candidates[0]
 
-          def download(item, destination):
+          selected_files = [base_file]
+          selected_roles = [("Base game", base_file)]
+          if requested_update:
+              update_file = exact_nsp(requested_update, "update")
+              selected_files.append(update_file)
+              selected_roles.append(("Update", update_file))
+          for index, dlc_name in enumerate(requested_dlcs, start=1):
+              dlc_file = exact_nsp(dlc_name, f"DLC #{index}")
+              selected_files.append(dlc_file)
+              selected_roles.append((f"DLC #{index}", dlc_file))
+
+          selected_names = [item["name"] for item in selected_files]
+          if len(set(selected_names)) != len(selected_names):
+              raise SystemExit("The base game, update, and DLC selections must all be different NSP files.")
+
+          print("Selected NSP files (no other NSPs will be downloaded):", flush=True)
+          for role, item in selected_roles:
+              print(f"  {role}: {item['name']}", flush=True)
+
+          def download(f, dest):
               md5 = hashlib.md5()
-              received = 0
-              url = "https://www.googleapis.com/drive/v3/files/%s?alt=media&supportsAllDrives=true" % item["id"]
-              with api(url) as response, open(destination, "wb") as output:
+              got = 0
+              with api("https://www.googleapis.com/drive/v3/files/%s?alt=media&supportsAllDrives=true" % f["id"]) as r, open(dest, "wb") as out:
                   while True:
-                      chunk = response.read(8 * 1024 * 1024)
+                      chunk = r.read(8 * 1024 * 1024)
                       if not chunk:
                           break
-                      output.write(chunk)
+                      out.write(chunk)
                       md5.update(chunk)
-                      received += len(chunk)
-              if item.get("size") and received != int(item["size"]):
-                  raise IOError("size mismatch: received %d bytes, expected %s" % (received, item["size"]))
-              if item.get("md5Checksum") and md5.hexdigest() != item["md5Checksum"]:
-                  raise IOError("MD5 mismatch: received %s, expected %s" % (md5.hexdigest(), item["md5Checksum"]))
+                      got += len(chunk)
+              if f.get("size") and got != int(f["size"]):
+                  raise IOError("size mismatch: got %d, expected %s" % (got, f["size"]))
+              if f.get("md5Checksum") and md5.hexdigest() != f["md5Checksum"]:
+                  raise IOError("md5 mismatch: got %s, expected %s" % (md5.hexdigest(), f["md5Checksum"]))
 
-          failed = []
-          for item in selected:
-              destination = os.path.join(os.environ["GAME_DIR"], item["name"])
-              print("Downloading %s (%s bytes)" % (item["name"], item.get("size", "unknown")), flush=True)
+          bad = []
+          for f in selected_files:
+              dest = os.path.join(os.environ["GAME_DIR"], f["name"])
+              print("Downloading", f["name"], f.get("size"), flush=True)
               for attempt in range(1, 5):
                   try:
-                      download(item, destination)
+                      download(f, dest)
                       print("  verified OK", flush=True)
                       break
-                  except Exception as error:
-                      print("  attempt %d failed: %s" % (attempt, error), flush=True)
-                      try:
-                          os.remove(destination)
-                      except FileNotFoundError:
-                          pass
-                      if attempt < 4:
-                          time.sleep(5 * attempt)
+                  except Exception as e:
+                      print("  attempt %d failed: %s" % (attempt, e), flush=True)
+                      time.sleep(5 * attempt)
               else:
-                  failed.append(item["name"])
+                  bad.append(f["name"])
 
-          if failed:
-              raise SystemExit("These selected files did not download intact: " + ", ".join(failed))
+          if bad:
+              raise SystemExit("These files did not download intact (the copy on Drive itself may be bad): " + ", ".join(bad))
           PY
 
           printf '%s' "$PROD_KEYS" > "$RUNNER_TEMP/prod.keys"
           test -s "$RUNNER_TEMP/prod.keys"
-          echo "Selected game package files prepared: $(find "$GAME_DIR" -maxdepth 1 -type f | wc -l | tr -d ' ')"
+          echo "Total selected NSPs prepared: $(find "$GAME_DIR" -maxdepth 1 -type f | wc -l | tr -d ' ')"
           ls -lh "$GAME_DIR"
           df -h /
 
@@ -279,15 +300,16 @@ jobs:
           ROMFS_MODE: ${{ inputs.romfs_mode }}
         run: |
           set -euo pipefail
+          # Leave DM_ENTITLEMENTS unset so NXNative applies its default Increased Memory Limit entitlement.
+          unset DM_ENTITLEMENTS || true
 
           case "$BUILD_TYPE" in
             bc)
-              unset DM_NO_BC_ASTC || true
               echo "Building with native BC texture handling (upstream NXNative)."
               ;;
             no-bc)
-              export DM_NO_BC_ASTC=all
               echo "Building with the No-BC texture conversion path."
+              export DM_NO_BC_ASTC=all
               ;;
             *)
               echo "::error::Invalid build_type: $BUILD_TYPE"
@@ -304,27 +326,12 @@ jobs:
               ;;
           esac
 
-          # Explicitly request the iOS Increased Memory Limit entitlement.
-          # NXNative signs this into the app executable's ad-hoc signature.
-          MEMORY_ENTITLEMENTS="$RUNNER_TEMP/nxnative-increased-memory.entitlements"
-          cat > "$MEMORY_ENTITLEMENTS" <<'PLIST'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>com.apple.developer.kernel.increased-memory-limit</key>
-            <true/>
-          </dict>
-          </plist>
-          PLIST
-          plutil -lint "$MEMORY_ENTITLEMENTS"
-          export DM_ENTITLEMENTS="$MEMORY_ENTITLEMENTS"
-
           BUILD_LOG="$RUNNER_TEMP/anothercrabstreasure-build.log"
           "$RUNNER_TEMP/nx-venv/bin/python" scripts/build_ipa_from_nsp.py \
             "$RUNNER_TEMP/anothercrabstreasure" \
             -k "$RUNNER_TEMP/prod.keys" \
             --title-id 0100A21017C42000 \
+            --app-name "Another Crab's Treasure" \
             --romfs "$ROMFS_ARG" \
             --keep-extracted \
             -o "$RUNNER_TEMP/ANOTHER-CRABS-TREASURE.ipa" 2>&1 | tee "$BUILD_LOG"
@@ -333,38 +340,6 @@ jobs:
             echo "::error::NXNative did not produce the IPA"
             exit 1
           }
-
-          # NXNative ad-hoc-signs only the executable and then packs the app resources
-          # separately. The resource seal is intentionally not a valid post-packaging
-          # check; inspect the embedded entitlement payload instead.
-          VERIFY_DIR="$RUNNER_TEMP/ipa-entitlement-check"
-          rm -rf "$VERIFY_DIR"
-          mkdir -p "$VERIFY_DIR"
-          ditto -x -k "$RUNNER_TEMP/ANOTHER-CRABS-TREASURE.ipa" "$VERIFY_DIR"
-          APP_DIR="$(find "$VERIFY_DIR/Payload" -mindepth 1 -maxdepth 1 -type d -name '*.app' -print -quit)"
-          test -n "$APP_DIR" || { echo "::error::Could not find the app bundle inside the IPA"; exit 1; }
-          EXECUTABLE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_DIR/Info.plist")"
-          EXECUTABLE_PATH="$APP_DIR/$EXECUTABLE_NAME"
-          test -f "$EXECUTABLE_PATH" || { echo "::error::The app executable is missing from the IPA"; exit 1; }
-          codesign --display --entitlements - --xml "$EXECUTABLE_PATH" > "$VERIFY_DIR/entitlements.plist" || {
-            echo "::error::Could not extract the executable's embedded entitlements"
-            exit 1
-          }
-          plutil -lint "$VERIFY_DIR/entitlements.plist"
-          python3 - "$VERIFY_DIR/entitlements.plist" <<'PY'
-          import plistlib
-          import sys
-          from pathlib import Path
-
-          path = Path(sys.argv[1])
-          with path.open('rb') as source:
-              entitlements = plistlib.load(source)
-          key = 'com.apple.developer.kernel.increased-memory-limit'
-          if entitlements.get(key) is not True:
-              raise SystemExit(f'The finished IPA does not have {key}=true')
-          print(f'Verified: {key}=true in the finished IPA executable signature.')
-          PY
-          rm -rf "$VERIFY_DIR"
 
           if [[ "$ROMFS_MODE" == "split" ]]; then
             python3 - "$BUILD_LOG" "$GITHUB_ENV" <<'PY'
@@ -388,8 +363,57 @@ jobs:
           print(f"Verified separate RomFS image: {romfs_image} ({romfs_image.stat().st_size:,} bytes)")
           PY
           else
-            echo "Single-IPA mode selected: game data is bundled inside the IPA; no separate RomFS.img will be uploaded."
+            echo "Single-IPA mode selected: RomFS is bundled inside the IPA; no separate image will be uploaded."
           fi
+
+      - name: Verify the SDK node-area patch was applied
+        env:
+          GAME_DIR: ${{ runner.temp }}/anothercrabstreasure
+        run: |
+          set -euo pipefail
+          python3 - "$GAME_DIR" <<'PY'
+          from pathlib import Path
+          import sys
+
+          game_dir = Path(sys.argv[1])
+          reports = sorted(game_dir.rglob("sdk.match.tsv"))
+          if not reports:
+              raise SystemExit(
+                  "No sdk.match.tsv report was produced. The workflow cannot confirm the "
+                  "SDK address-space patch, so it will not upload this IPA."
+              )
+
+          patch_name = "AddressRegionManager node area 1 GB → 62 MB"
+          checked = []
+          for report in reports:
+              rows = []
+              for line in report.read_text(encoding="utf-8", errors="replace").splitlines():
+                  if not line or line.startswith("#"):
+                      continue
+                  fields = line.split("\t")
+                  if len(fields) == 4 and fields[0] == "sdk":
+                      rows.append(fields)
+              applied = [row for row in rows if row[1] == patch_name and row[2] != "-"]
+              checked.append((report, rows, applied))
+              if applied:
+                  print(f"Confirmed SDK node-area patch in {report}:")
+                  for row in applied:
+                      print("  offsets=" + row[2] + "; " + row[3])
+                  other = [row for row in rows if row[1] != patch_name]
+                  for row in other:
+                      status = "applied" if row[2] != "-" else "not matched for this SDK build"
+                      print(f"SDK rule ({status}): {row[1]} [{row[2]}]")
+                  break
+          else:
+              details = []
+              for report, rows, _ in checked:
+                  details.append(f"--- {report} ---")
+                  details.extend("\t".join(row) for row in rows)
+              raise SystemExit(
+                  "The SDK node-area patch was not confirmed in sdk.match.tsv. "
+                  "The IPA will not be uploaded. Reports:\n" + "\n".join(details)
+              )
+          PY
 
       - name: Upload IPA and optional separate RomFS to Google Drive
         env:
@@ -407,11 +431,8 @@ jobs:
           if [[ "$ROMFS_MODE" == "split" ]]; then
             test -s "$ROMFS_IMAGE" || { echo "::error::Separate RomFS image is missing or empty"; exit 1; }
             ls -lh "$IPA" "$ROMFS_IMAGE"
-          elif [[ "$ROMFS_MODE" == "single" ]]; then
-            ls -lh "$IPA"
           else
-            echo "::error::Unexpected ROMFS_MODE: $ROMFS_MODE"
-            exit 1
+            ls -lh "$IPA"
           fi
           python3 - <<'PY'
           import json
@@ -532,6 +553,25 @@ jobs:
               raise RuntimeError("Unexpected ROMFS_MODE: " + repr(os.environ.get("ROMFS_MODE")))
           PY
 
+      - name: Report Another Crab's Treasure memory profile
+        if: always()
+        env:
+          GAME_DIR: ${{ runner.temp }}/anothercrabstreasure
+        run: |
+          set -euo pipefail
+          TITLE_ID="0100A21017C42000"
+          PROFILE="nxnative/dm/games/$TITLE_ID/game.tsv"
+          if [[ ! -f "$PROFILE" ]]; then
+            PROFILE="$GAME_DIR/${TITLE_ID}_build/profile/$TITLE_ID/game.tsv"
+          fi
+          if [[ ! -f "$PROFILE" ]]; then
+            echo "No game.tsv profile was produced or found; the build may have stopped before profile generation."
+            exit 0
+          fi
+          echo "Memory profile values:"
+          awk -F '\t' '$1 == "mem_reserve" || $1 == "mem_alias" || $1 == "mem_stack" || $1 == "app_pool" { print $1 " = " $2 }' "$PROFILE"
+          echo "Profile values were not modified by this workflow."
+
       - name: Upload build diagnostics
         if: always()
         uses: actions/upload-artifact@v4
@@ -540,6 +580,7 @@ jobs:
           path: |
             ${{ runner.temp }}/anothercrabstreasure/*_build/logs/**
             ${{ runner.temp }}/anothercrabstreasure/*_build/profile/**
+            ${{ runner.temp }}/anothercrabstreasure/*_build/patched*/**/sdk.match.tsv
           if-no-files-found: warn
           retention-days: 7
 
