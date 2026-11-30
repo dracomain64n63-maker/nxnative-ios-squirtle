@@ -304,9 +304,21 @@ jobs:
               ;;
           esac
 
-          # Keep NXNative's default Increased Memory Limit entitlement enabled.
-          # Its build script embeds this entitlement when DM_ENTITLEMENTS is unset.
-          unset DM_ENTITLEMENTS || true
+          # Explicitly request the iOS Increased Memory Limit entitlement.
+          # NXNative signs this into the app executable's ad-hoc signature.
+          MEMORY_ENTITLEMENTS="$RUNNER_TEMP/nxnative-increased-memory.entitlements"
+          cat > "$MEMORY_ENTITLEMENTS" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>com.apple.developer.kernel.increased-memory-limit</key>
+            <true/>
+          </dict>
+          </plist>
+          PLIST
+          plutil -lint "$MEMORY_ENTITLEMENTS"
+          export DM_ENTITLEMENTS="$MEMORY_ENTITLEMENTS"
 
           BUILD_LOG="$RUNNER_TEMP/anothercrabstreasure-build.log"
           "$RUNNER_TEMP/nx-venv/bin/python" scripts/build_ipa_from_nsp.py \
@@ -322,12 +334,9 @@ jobs:
             exit 1
           }
 
-          grep -Fq "entitlements in the executable's ad-hoc signature" "$BUILD_LOG" || {
-            echo "::error::The build log did not confirm that the executable carries entitlements"
-            exit 1
-          }
-
-          # Verify the exact Increased Memory Limit entitlement in the finished IPA.
+          # Do not inspect the outer Python build log for a message emitted by a nested
+          # build script: NXNative captures some child-process output in its own log files.
+          # Inspect the executable in the finished IPA directly instead.
           VERIFY_DIR="$RUNNER_TEMP/ipa-entitlement-check"
           rm -rf "$VERIFY_DIR"
           mkdir -p "$VERIFY_DIR"
@@ -337,19 +346,28 @@ jobs:
           EXECUTABLE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_DIR/Info.plist")"
           EXECUTABLE_PATH="$APP_DIR/$EXECUTABLE_NAME"
           test -f "$EXECUTABLE_PATH" || { echo "::error::The app executable is missing from the IPA"; exit 1; }
-          codesign -d --entitlements :- "$EXECUTABLE_PATH" > "$VERIFY_DIR/entitlements.plist" 2>&1 || {
-            echo "::error::Could not read the executable's embedded entitlements"
+          codesign --verify --strict "$EXECUTABLE_PATH" || {
+            echo "::error::The app executable's ad-hoc code signature did not verify"
             exit 1
           }
-          grep -Fq 'com.apple.developer.kernel.increased-memory-limit' "$VERIFY_DIR/entitlements.plist" || {
-            echo "::error::The finished IPA is missing the Increased Memory Limit entitlement"
+          codesign --display --entitlements - --xml "$EXECUTABLE_PATH" > "$VERIFY_DIR/entitlements.plist" || {
+            echo "::error::Could not extract the executable's embedded entitlements"
             exit 1
           }
-          grep -Eq '<true[[:space:]]*/>' "$VERIFY_DIR/entitlements.plist" || {
-            echo "::error::The Increased Memory Limit entitlement is not set to true"
-            exit 1
-          }
-          echo "Verified: Increased Memory Limit entitlement is embedded and enabled in the finished IPA."
+          plutil -lint "$VERIFY_DIR/entitlements.plist"
+          python3 - "$VERIFY_DIR/entitlements.plist" <<'PY'
+          import plistlib
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          with path.open('rb') as source:
+              entitlements = plistlib.load(source)
+          key = 'com.apple.developer.kernel.increased-memory-limit'
+          if entitlements.get(key) is not True:
+              raise SystemExit(f'The finished IPA does not have {key}=true')
+          print(f'Verified: {key}=true in the finished IPA executable signature.')
+          PY
           rm -rf "$VERIFY_DIR"
 
           if [[ "$ROMFS_MODE" == "split" ]]; then
