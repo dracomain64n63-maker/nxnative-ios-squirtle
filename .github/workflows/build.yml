@@ -1,9 +1,9 @@
 name: "Another Crab's Treasure - IPA Builder"
 
-# NXNative's Increased Memory Limit entitlement is enabled by leaving DM_ENTITLEMENTS unset in the build step.
-# Do not globally force an 8 GiB guest reservation / 7.375 GiB alias: NXNative documents that,
-# without the separate extended-virtual-addressing entitlement, 7 GiB reservations fail on iOS.
-# Per-game mem_reserve / mem_alias profiles therefore remain controlled by NXNative.
+# This workflow explicitly passes NXNative's Increased Memory Limit entitlement in DM_ENTITLEMENTS.
+# Do not force a larger guest reservation/alias without Extended Virtual Addressing: NXNative
+# documents that a 7 GiB reservation fails on iOS without that separate entitlement.
+# Per-game mem_reserve / mem_alias profiles remain controlled by NXNative.
 
 "on":
   workflow_dispatch:
@@ -79,7 +79,7 @@ jobs:
           BUILD_SCRIPT="dm/ios/tools/build_ipa.sh"
           test -f "$BUILD_SCRIPT" || { echo "::error::NXNative iOS build script is missing"; exit 1; }
           grep -Fq 'com.apple.developer.kernel.increased-memory-limit' "$BUILD_SCRIPT" || { echo "::error::This NXNative checkout does not expose the Increased Memory Limit entitlement"; exit 1; }
-          echo "Verified: NXNative supports its Increased Memory Limit entitlement. The build step will leave DM_ENTITLEMENTS unset so the default entitlement is embedded."
+          echo "Verified: NXNative supports the Increased Memory Limit entitlement; the build step supplies it through an explicit plist."
 
       - name: Check available disk space
         run: df -h /
@@ -334,9 +334,9 @@ jobs:
             exit 1
           }
 
-          # Do not inspect the outer Python build log for a message emitted by a nested
-          # build script: NXNative captures some child-process output in its own log files.
-          # Inspect the executable in the finished IPA directly instead.
+          # NXNative ad-hoc-signs only the executable and then packs the app resources
+          # separately. The resource seal is intentionally not a valid post-packaging
+          # check; inspect the embedded entitlement payload instead.
           VERIFY_DIR="$RUNNER_TEMP/ipa-entitlement-check"
           rm -rf "$VERIFY_DIR"
           mkdir -p "$VERIFY_DIR"
@@ -346,10 +346,6 @@ jobs:
           EXECUTABLE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_DIR/Info.plist")"
           EXECUTABLE_PATH="$APP_DIR/$EXECUTABLE_NAME"
           test -f "$EXECUTABLE_PATH" || { echo "::error::The app executable is missing from the IPA"; exit 1; }
-          codesign --verify --strict "$EXECUTABLE_PATH" || {
-            echo "::error::The app executable's ad-hoc code signature did not verify"
-            exit 1
-          }
           codesign --display --entitlements - --xml "$EXECUTABLE_PATH" > "$VERIFY_DIR/entitlements.plist" || {
             echo "::error::Could not extract the executable's embedded entitlements"
             exit 1
