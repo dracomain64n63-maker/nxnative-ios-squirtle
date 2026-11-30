@@ -1,4 +1,9 @@
-name: "Another Crab's Treasure - IPA (No-BC)"
+name: "Another Crab's Treasure - IPA Builder"
+
+# NXNative's Increased Memory Limit entitlement is enabled by leaving DM_ENTITLEMENTS unset in the build step.
+# Do not globally force an 8 GiB guest reservation / 7.375 GiB alias: NXNative documents that,
+# without the separate extended-virtual-addressing entitlement, 7 GiB reservations fail on iOS.
+# Per-game mem_reserve / mem_alias profiles therefore remain controlled by NXNative.
 
 "on":
   workflow_dispatch:
@@ -6,7 +11,7 @@ name: "Another Crab's Treasure - IPA (No-BC)"
       drive_folder_id:
         description: "Google Drive folder ID holding the Another Crab's Treasure NSP/XCI/NSZ files (base + update + DLC)"
         required: true
-        default: ""
+        default: "18124_i299D2QXonyJQ5uLWyu09GWjKxM"
       base_game_file:
         description: "Exact Google Drive filename of the required base-game package (.nsp/.xci/.nsz/.xcz)"
         required: true
@@ -25,6 +30,22 @@ name: "Another Crab's Treasure - IPA (No-BC)"
         description: "Drive folder ID to put the finished IPA in (empty = the same folder as the game files)"
         required: false
         default: ""
+      build_type:
+        description: "Choose native BC texture handling or the No-BC conversion path"
+        type: choice
+        required: true
+        default: no-bc
+        options:
+          - no-bc
+          - bc
+      romfs_mode:
+        description: "Single IPA with game data bundled, or split output with a separate RomFS.img"
+        type: choice
+        required: true
+        default: split
+        options:
+          - single
+          - split
 
 permissions:
   contents: read
@@ -35,12 +56,30 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: Check out NXNative No-BC
+      - name: Check out NXNative (BC)
+        if: inputs.build_type == 'bc'
         uses: actions/checkout@v4
         with:
-          repository: mianmuhammadse/nxnative
+          repository: seedds/nxnative
+          ref: main
+          path: nxnative
+
+      - name: Check out NXNative (No-BC)
+        if: inputs.build_type == 'no-bc'
+        uses: actions/checkout@v4
+        with:
+          repository: mianmuhammadse/nxnative-nobc
           ref: no-bc
           path: nxnative
+
+      - name: Verify Increased Memory Limit support
+        working-directory: nxnative
+        run: |
+          set -euo pipefail
+          BUILD_SCRIPT="dm/ios/tools/build_ipa.sh"
+          test -f "$BUILD_SCRIPT" || { echo "::error::NXNative iOS build script is missing"; exit 1; }
+          grep -Fq 'com.apple.developer.kernel.increased-memory-limit' "$BUILD_SCRIPT" || { echo "::error::This NXNative checkout does not expose the Increased Memory Limit entitlement"; exit 1; }
+          echo "Verified: NXNative supports its Increased Memory Limit entitlement. The build step will leave DM_ENTITLEMENTS unset so the default entitlement is embedded."
 
       - name: Check available disk space
         run: df -h /
@@ -233,47 +272,112 @@ jobs:
           ls -lh "$GAME_DIR"
           df -h /
 
-      - name: "Build unsigned Another Crab's Treasure IPA with selected packages"
+      - name: Build unsigned Another Crab's Treasure IPA
         working-directory: nxnative
         env:
-          DM_NO_BC_ASTC: all
+          BUILD_TYPE: ${{ inputs.build_type }}
+          ROMFS_MODE: ${{ inputs.romfs_mode }}
         run: |
           set -euo pipefail
+
+          case "$BUILD_TYPE" in
+            bc)
+              unset DM_NO_BC_ASTC || true
+              echo "Building with native BC texture handling (upstream NXNative)."
+              ;;
+            no-bc)
+              export DM_NO_BC_ASTC=all
+              echo "Building with the No-BC texture conversion path."
+              ;;
+            *)
+              echo "::error::Invalid build_type: $BUILD_TYPE"
+              exit 1
+              ;;
+          esac
+
+          case "$ROMFS_MODE" in
+            single) ROMFS_ARG=bundle ;;
+            split)  ROMFS_ARG=separate ;;
+            *)
+              echo "::error::Invalid romfs_mode: $ROMFS_MODE"
+              exit 1
+              ;;
+          esac
+
+          # Keep NXNative's default Increased Memory Limit entitlement enabled.
+          # Its build script embeds this entitlement when DM_ENTITLEMENTS is unset.
+          unset DM_ENTITLEMENTS || true
+
           BUILD_LOG="$RUNNER_TEMP/anothercrabstreasure-build.log"
           "$RUNNER_TEMP/nx-venv/bin/python" scripts/build_ipa_from_nsp.py \
             "$RUNNER_TEMP/anothercrabstreasure" \
             -k "$RUNNER_TEMP/prod.keys" \
-            --allow-other-metal \
-            --romfs separate \
+            --title-id 0100A21017C42000 \
+            --romfs "$ROMFS_ARG" \
             --keep-extracted \
             -o "$RUNNER_TEMP/ANOTHER-CRABS-TREASURE.ipa" 2>&1 | tee "$BUILD_LOG"
 
-          python3 - "$BUILD_LOG" "$GITHUB_ENV" <<'PY'
-          import os
+          test -s "$RUNNER_TEMP/ANOTHER-CRABS-TREASURE.ipa" || {
+            echo "::error::NXNative did not produce the IPA"
+            exit 1
+          }
+
+          grep -Fq "entitlements in the executable's ad-hoc signature" "$BUILD_LOG" || {
+            echo "::error::The build log did not confirm that the executable carries entitlements"
+            exit 1
+          }
+
+          # Verify the exact Increased Memory Limit entitlement in the finished IPA.
+          VERIFY_DIR="$RUNNER_TEMP/ipa-entitlement-check"
+          rm -rf "$VERIFY_DIR"
+          mkdir -p "$VERIFY_DIR"
+          ditto -x -k "$RUNNER_TEMP/ANOTHER-CRABS-TREASURE.ipa" "$VERIFY_DIR"
+          APP_DIR="$(find "$VERIFY_DIR/Payload" -mindepth 1 -maxdepth 1 -type d -name '*.app' -print -quit)"
+          test -n "$APP_DIR" || { echo "::error::Could not find the app bundle inside the IPA"; exit 1; }
+          EXECUTABLE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_DIR/Info.plist")"
+          EXECUTABLE_PATH="$APP_DIR/$EXECUTABLE_NAME"
+          test -f "$EXECUTABLE_PATH" || { echo "::error::The app executable is missing from the IPA"; exit 1; }
+          codesign -d --entitlements :- "$EXECUTABLE_PATH" > "$VERIFY_DIR/entitlements.plist" 2>&1 || {
+            echo "::error::Could not read the executable's embedded entitlements"
+            exit 1
+          }
+          grep -Fq 'com.apple.developer.kernel.increased-memory-limit' "$VERIFY_DIR/entitlements.plist" || {
+            echo "::error::The finished IPA is missing the Increased Memory Limit entitlement"
+            exit 1
+          }
+          grep -Eq '<true[[:space:]]*/>' "$VERIFY_DIR/entitlements.plist" || {
+            echo "::error::The Increased Memory Limit entitlement is not set to true"
+            exit 1
+          }
+          echo "Verified: Increased Memory Limit entitlement is embedded and enabled in the finished IPA."
+          rm -rf "$VERIFY_DIR"
+
+          if [[ "$ROMFS_MODE" == "split" ]]; then
+            python3 - "$BUILD_LOG" "$GITHUB_ENV" <<'PY'
           import sys
           from pathlib import Path
 
           log_path, github_env = map(Path, sys.argv[1:])
           marker = "game files: separate (DM_COPY_ROMFS=NO), left out of the app; the image stays at "
-          matches = []
-          for line in log_path.read_text(errors="replace").splitlines():
-              if marker in line:
-                  matches.append(Path(line.split(marker, 1)[1].strip()))
-
+          matches = [
+              Path(line.split(marker, 1)[1].strip())
+              for line in log_path.read_text(errors="replace").splitlines()
+              if marker in line
+          ]
           if not matches:
               raise SystemExit("Build log did not report the separate RomFS image path")
           romfs_image = matches[-1].expanduser().resolve()
-          if not romfs_image.is_file():
-              raise SystemExit(f"Separate RomFS image does not exist: {romfs_image}")
-          if romfs_image.stat().st_size == 0:
-              raise SystemExit(f"Separate RomFS image is empty: {romfs_image}")
-
-          with github_env.open("a") as out:
+          if not romfs_image.is_file() or romfs_image.stat().st_size == 0:
+              raise SystemExit(f"Separate RomFS image is missing or empty: {romfs_image}")
+          with github_env.open("a", encoding="utf-8") as out:
               out.write(f"ROMFS_IMAGE={romfs_image}\n")
           print(f"Verified separate RomFS image: {romfs_image} ({romfs_image.stat().st_size:,} bytes)")
           PY
+          else
+            echo "Single-IPA mode selected: game data is bundled inside the IPA; no separate RomFS.img will be uploaded."
+          fi
 
-      - name: Upload IPA and separate game data to Google Drive
+      - name: Upload IPA and optional separate RomFS to Google Drive
         env:
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
@@ -281,12 +385,20 @@ jobs:
           OUTPUT_FOLDER_ID: ${{ inputs.output_folder_id }}
           DRIVE_FOLDER_ID: ${{ inputs.drive_folder_id }}
           IPA: ${{ runner.temp }}/ANOTHER-CRABS-TREASURE.ipa
+          ROMFS_MODE: ${{ inputs.romfs_mode }}
           ROMFS_IMAGE: ${{ env.ROMFS_IMAGE }}
         run: |
           set -euo pipefail
           test -s "$IPA" || { echo "::error::No IPA was produced"; exit 1; }
-          test -s "$ROMFS_IMAGE" || { echo "::error::Separate RomFS image is missing or empty"; exit 1; }
-          ls -lh "$IPA" "$ROMFS_IMAGE"
+          if [[ "$ROMFS_MODE" == "split" ]]; then
+            test -s "$ROMFS_IMAGE" || { echo "::error::Separate RomFS image is missing or empty"; exit 1; }
+            ls -lh "$IPA" "$ROMFS_IMAGE"
+          elif [[ "$ROMFS_MODE" == "single" ]]; then
+            ls -lh "$IPA"
+          else
+            echo "::error::Unexpected ROMFS_MODE: $ROMFS_MODE"
+            exit 1
+          fi
           python3 - <<'PY'
           import json
           import os
@@ -400,7 +512,10 @@ jobs:
               print(f"Drive upload complete: {remote_name} (file ID: {result.get('id', 'unknown')})", flush=True)
 
           upload_file(os.environ["IPA"], "ANOTHER-CRABS-TREASURE.ipa")
-          upload_file(os.environ["ROMFS_IMAGE"], "RomFS.img")
+          if os.environ.get("ROMFS_MODE") == "split":
+              upload_file(os.environ["ROMFS_IMAGE"], "RomFS.img")
+          elif os.environ.get("ROMFS_MODE") != "single":
+              raise RuntimeError("Unexpected ROMFS_MODE: " + repr(os.environ.get("ROMFS_MODE")))
           PY
 
       - name: Upload build diagnostics
