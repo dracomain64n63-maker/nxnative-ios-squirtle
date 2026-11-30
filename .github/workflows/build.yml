@@ -1,35 +1,30 @@
-name: "Another Crab's Treasure - IPA Builder"
+name: "Another Crab's Treasure - IPA (No-BC)"
 
 "on":
   workflow_dispatch:
     inputs:
       drive_folder_id:
-        description: "Google Drive folder ID holding Another Crab's Treasure NSP file(s)"
+        description: "Google Drive folder ID holding the Another Crab's Treasure NSP/XCI/NSZ files (base + update + DLC)"
         required: true
-      nsp_filename:
-        description: "Exact base-game NSP filename. Leave blank only when the folder contains exactly one NSP."
+        default: ""
+      base_game_file:
+        description: "Exact Google Drive filename of the required base-game package (.nsp/.xci/.nsz/.xcz)"
+        required: true
+        type: string
+      update_file:
+        description: "Exact Google Drive filename of the optional update package (leave blank for no update)"
         required: false
+        type: string
+        default: ""
+      dlc_files:
+        description: "Optional exact DLC filenames, separated by commas (leave blank for no DLC)"
+        required: false
+        type: string
         default: ""
       output_folder_id:
-        description: "Drive folder ID to put the finished IPA and optional RomFS image in (empty = the same folder as the game files)"
+        description: "Drive folder ID to put the finished IPA in (empty = the same folder as the game files)"
         required: false
         default: ""
-      build_type:
-        description: "Use BC textures or the No-BC conversion path"
-        type: choice
-        required: true
-        default: no-bc
-        options:
-          - no-bc
-          - bc
-      romfs_mode:
-        description: "Package game files inside the IPA or as a separate RomFS.img"
-        type: choice
-        required: true
-        default: split
-        options:
-          - single
-          - split
 
 permissions:
   contents: read
@@ -40,19 +35,10 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: Check out NXNative (BC)
-        if: inputs.build_type == 'bc'
+      - name: Check out NXNative No-BC
         uses: actions/checkout@v4
         with:
-          repository: seedds/nxnative
-          ref: main
-          path: nxnative
-
-      - name: Check out NXNative (No-BC)
-        if: inputs.build_type == 'no-bc'
-        uses: actions/checkout@v4
-        with:
-          repository: mianmuhammadse/nxnative-nobc
+          repository: mianmuhammadse/nxnative
           ref: no-bc
           path: nxnative
 
@@ -83,29 +69,42 @@ jobs:
           echo "Disk space after cleanup:"
           df -h /
 
-      - name: Download game from Google Drive and write keys
+      - name: Download selected base game, update, DLC, and write keys
         env:
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
           FOLDER_ID: ${{ inputs.drive_folder_id }}
-          NSP_FILENAME: ${{ inputs.nsp_filename }}
+          BASE_GAME_FILE: ${{ inputs.base_game_file }}
+          UPDATE_FILE: ${{ inputs.update_file }}
+          DLC_FILES: ${{ inputs.dlc_files }}
           PROD_KEYS: ${{ secrets.PROD_KEYS }}
         run: |
           set -euo pipefail
           GAME_DIR="$RUNNER_TEMP/anothercrabstreasure"
+          rm -rf "$GAME_DIR"
           mkdir -p "$GAME_DIR"
 
-          for name in GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET GOOGLE_REFRESH_TOKEN FOLDER_ID PROD_KEYS; do
+          for name in GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET GOOGLE_REFRESH_TOKEN FOLDER_ID BASE_GAME_FILE PROD_KEYS; do
             test -n "${!name}" || { echo "Missing required secret or input: $name"; exit 1; }
           done
 
           GAME_DIR="$GAME_DIR" "$RUNNER_TEMP/nx-venv/bin/python" - <<'PY'
-          import hashlib, json, os, time, urllib.error, urllib.parse, urllib.request
+          import hashlib
+          import json
+          import os
+          import re
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
 
-          GAME_EXT = (".nsp",)
+          GAME_EXT = (".nsp", ".xci", ".nsz", ".xcz")
+          TOKEN_CACHE = {"value": None, "time": 0.0}
 
           def token():
+              if TOKEN_CACHE["value"] and time.time() - TOKEN_CACHE["time"] < 2400:
+                  return TOKEN_CACHE["value"]
               data = urllib.parse.urlencode({
                   "client_id": os.environ["GOOGLE_CLIENT_ID"].strip(),
                   "client_secret": os.environ["GOOGLE_CLIENT_SECRET"].strip(),
@@ -113,15 +112,38 @@ jobs:
                   "grant_type": "refresh_token",
               }).encode()
               try:
-                  with urllib.request.urlopen("https://oauth2.googleapis.com/token", data) as r:
-                      return json.load(r)["access_token"]
-              except urllib.error.HTTPError as e:
-                  print("GOOGLE TOKEN ERROR %d: %s" % (e.code, e.read().decode()), flush=True)
+                  with urllib.request.urlopen("https://oauth2.googleapis.com/token", data=data, timeout=60) as response:
+                      TOKEN_CACHE["value"] = json.load(response)["access_token"]
+                  TOKEN_CACHE["time"] = time.time()
+                  return TOKEN_CACHE["value"]
+              except urllib.error.HTTPError as error:
+                  print("GOOGLE TOKEN ERROR %d: %s" % (error.code, error.read().decode(errors="replace")), flush=True)
                   raise
 
           def api(url):
-              req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token()})
-              return urllib.request.urlopen(req)
+              request = urllib.request.Request(url, headers={"Authorization": "Bearer " + token()})
+              return urllib.request.urlopen(request, timeout=300)
+
+          base_name = os.environ["BASE_GAME_FILE"].strip()
+          update_name = os.environ.get("UPDATE_FILE", "").strip()
+          dlc_raw = os.environ.get("DLC_FILES", "").strip()
+          dlc_names = [part.strip() for part in re.split(r"[,\r\n]+", dlc_raw) if part.strip()]
+
+          def validate_filename(label, name):
+              if not name or name in (".", "..") or "/" in name or "\\" in name:
+                  raise SystemExit("Invalid %s filename: %r" % (label, name))
+              if not name.lower().endswith(GAME_EXT):
+                  raise SystemExit("%s must end in .nsp, .xci, .nsz, or .xcz: %s" % (label, name))
+
+          validate_filename("base game", base_name)
+          if update_name:
+              validate_filename("update", update_name)
+          for index, name in enumerate(dlc_names, 1):
+              validate_filename("DLC %d" % index, name)
+
+          selected_names = [base_name] + ([update_name] if update_name else []) + dlc_names
+          if len(selected_names) != len(set(selected_names)):
+              raise SystemExit("The same filename was selected more than once. Check the base, update, and DLC fields.")
 
           params = {
               "q": "'%s' in parents and trashed=false" % os.environ["FOLDER_ID"].strip(),
@@ -133,154 +155,125 @@ jobs:
           files = []
           while True:
               page_url = "https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(params)
-              page = json.load(api(page_url))
+              with api(page_url) as response:
+                  page = json.load(response)
               files.extend(page.get("files", []))
               next_page = page.get("nextPageToken")
               if not next_page:
                   break
               params["pageToken"] = next_page
-          # Download only one NSP. An explicit filename must match exactly; when it is
-          # omitted, the folder must contain exactly one NSP. This prevents accidentally
-          # combining a base game with an update, DLC, or another title.
-          requested_name = os.environ.get("NSP_FILENAME", "").strip()
-          nsps = [f for f in files if f["name"].lower().endswith(GAME_EXT)]
-          print("Folder holds %d file(s), %d NSP file(s)" % (len(files), len(nsps)), flush=True)
 
-          if requested_name:
-              selected_files = [f for f in nsps if f["name"] == requested_name]
-              if len(selected_files) != 1:
-                  available = "\n  ".join(f["name"] for f in nsps) or "none"
-                  raise SystemExit(
-                      f"Expected exactly one NSP named {requested_name!r}; found {len(selected_files)}. "
-                      f"NSP file(s) in folder:\n  {available}"
-                  )
-          else:
-              if len(nsps) != 1:
-                  available = "\n  ".join(f["name"] for f in nsps) or "none"
-                  raise SystemExit(
-                      "NSP_FILENAME was left blank, but the Drive folder does not contain "
-                      f"exactly one NSP (found {len(nsps)}). Enter the exact base-game filename "
-                      f"in the workflow input. NSP file(s) in folder:\n  {available}"
-                  )
-              selected_files = [nsps[0]]
+          games = [item for item in files if item.get("name", "").lower().endswith(GAME_EXT)]
+          by_name = {}
+          for item in games:
+              by_name.setdefault(item["name"], []).append(item)
 
-          print("Selected NSP (the workflow downloads no other NSPs):", flush=True)
-          print("  " + selected_files[0]["name"], flush=True)
+          selected = []
+          for name in selected_names:
+              matches = by_name.get(name, [])
+              if not matches:
+                  raise SystemExit("Selected file was not found in the specified Drive folder: %s" % name)
+              if len(matches) != 1:
+                  raise SystemExit("More than one Drive file has the exact name %r. Rename one so the selection is unambiguous." % name)
+              selected.append(matches[0])
 
-          def download(f, dest):
+          ids = [item["id"] for item in selected]
+          if len(ids) != len(set(ids)):
+              raise SystemExit("A Google Drive file was selected more than once under different names.")
+
+          print("Drive folder contains %d item(s), including %d supported game package(s)." % (len(files), len(games)), flush=True)
+          print("Selected base game: %s" % base_name, flush=True)
+          print("Selected update: %s" % (update_name or "none"), flush=True)
+          print("Selected DLC: %s" % (", ".join(dlc_names) if dlc_names else "none"), flush=True)
+
+          def download(item, destination):
               md5 = hashlib.md5()
-              got = 0
-              with api("https://www.googleapis.com/drive/v3/files/%s?alt=media&supportsAllDrives=true" % f["id"]) as r, open(dest, "wb") as out:
+              received = 0
+              url = "https://www.googleapis.com/drive/v3/files/%s?alt=media&supportsAllDrives=true" % item["id"]
+              with api(url) as response, open(destination, "wb") as output:
                   while True:
-                      chunk = r.read(8 * 1024 * 1024)
+                      chunk = response.read(8 * 1024 * 1024)
                       if not chunk:
                           break
-                      out.write(chunk)
+                      output.write(chunk)
                       md5.update(chunk)
-                      got += len(chunk)
-              if f.get("size") and got != int(f["size"]):
-                  raise IOError("size mismatch: got %d, expected %s" % (got, f["size"]))
-              if f.get("md5Checksum") and md5.hexdigest() != f["md5Checksum"]:
-                  raise IOError("md5 mismatch: got %s, expected %s" % (md5.hexdigest(), f["md5Checksum"]))
+                      received += len(chunk)
+              if item.get("size") and received != int(item["size"]):
+                  raise IOError("size mismatch: received %d bytes, expected %s" % (received, item["size"]))
+              if item.get("md5Checksum") and md5.hexdigest() != item["md5Checksum"]:
+                  raise IOError("MD5 mismatch: received %s, expected %s" % (md5.hexdigest(), item["md5Checksum"]))
 
-          bad = []
-          for f in selected_files:
-              dest = os.path.join(os.environ["GAME_DIR"], f["name"])
-              print("Downloading", f["name"], f.get("size"), flush=True)
+          failed = []
+          for item in selected:
+              destination = os.path.join(os.environ["GAME_DIR"], item["name"])
+              print("Downloading %s (%s bytes)" % (item["name"], item.get("size", "unknown")), flush=True)
               for attempt in range(1, 5):
                   try:
-                      download(f, dest)
+                      download(item, destination)
                       print("  verified OK", flush=True)
                       break
-                  except Exception as e:
-                      print("  attempt %d failed: %s" % (attempt, e), flush=True)
-                      time.sleep(5 * attempt)
+                  except Exception as error:
+                      print("  attempt %d failed: %s" % (attempt, error), flush=True)
+                      try:
+                          os.remove(destination)
+                      except FileNotFoundError:
+                          pass
+                      if attempt < 4:
+                          time.sleep(5 * attempt)
               else:
-                  bad.append(f["name"])
+                  failed.append(item["name"])
 
-          if bad:
-              raise SystemExit("These files did not download intact (the copy on Drive itself may be bad): " + ", ".join(bad))
+          if failed:
+              raise SystemExit("These selected files did not download intact: " + ", ".join(failed))
           PY
 
           printf '%s' "$PROD_KEYS" > "$RUNNER_TEMP/prod.keys"
           test -s "$RUNNER_TEMP/prod.keys"
-          echo "Total selected NSPs prepared: $(find "$GAME_DIR" -maxdepth 1 -type f | wc -l | tr -d ' ')"
+          echo "Selected game package files prepared: $(find "$GAME_DIR" -maxdepth 1 -type f | wc -l | tr -d ' ')"
           ls -lh "$GAME_DIR"
           df -h /
 
-      - name: Build unsigned Another Crab's Treasure IPA
+      - name: "Build unsigned Another Crab's Treasure IPA with selected packages"
         working-directory: nxnative
         env:
-          BUILD_TYPE: ${{ inputs.build_type }}
-          ROMFS_MODE: ${{ inputs.romfs_mode }}
+          DM_NO_BC_ASTC: all
         run: |
           set -euo pipefail
-
-          case "$BUILD_TYPE" in
-            bc)
-              echo "Building with native BC texture handling (upstream NXNative)."
-              ;;
-            no-bc)
-              echo "Building with the No-BC texture conversion path."
-              export DM_NO_BC_ASTC=all
-              ;;
-            *)
-              echo "::error::Invalid build_type: $BUILD_TYPE"
-              exit 1
-              ;;
-          esac
-
-          case "$ROMFS_MODE" in
-            single) ROMFS_ARG=bundle ;;
-            split)  ROMFS_ARG=separate ;;
-            *)
-              echo "::error::Invalid romfs_mode: $ROMFS_MODE"
-              exit 1
-              ;;
-          esac
-
           BUILD_LOG="$RUNNER_TEMP/anothercrabstreasure-build.log"
           "$RUNNER_TEMP/nx-venv/bin/python" scripts/build_ipa_from_nsp.py \
             "$RUNNER_TEMP/anothercrabstreasure" \
             -k "$RUNNER_TEMP/prod.keys" \
-            --title-id 0100A21017C42000 \
-            --package v0 \
-            --app-name "Another Crab's Treasure" \
-            --romfs "$ROMFS_ARG" \
+            --allow-other-metal \
+            --romfs separate \
             --keep-extracted \
             -o "$RUNNER_TEMP/ANOTHER-CRABS-TREASURE.ipa" 2>&1 | tee "$BUILD_LOG"
 
-          test -s "$RUNNER_TEMP/ANOTHER-CRABS-TREASURE.ipa" || {
-            echo "::error::NXNative did not produce the IPA"
-            exit 1
-          }
-
-          if [[ "$ROMFS_MODE" == "split" ]]; then
-            python3 - "$BUILD_LOG" "$GITHUB_ENV" <<'PY'
+          python3 - "$BUILD_LOG" "$GITHUB_ENV" <<'PY'
+          import os
           import sys
           from pathlib import Path
 
           log_path, github_env = map(Path, sys.argv[1:])
           marker = "game files: separate (DM_COPY_ROMFS=NO), left out of the app; the image stays at "
-          matches = [
-              Path(line.split(marker, 1)[1].strip())
-              for line in log_path.read_text(errors="replace").splitlines()
-              if marker in line
-          ]
+          matches = []
+          for line in log_path.read_text(errors="replace").splitlines():
+              if marker in line:
+                  matches.append(Path(line.split(marker, 1)[1].strip()))
+
           if not matches:
               raise SystemExit("Build log did not report the separate RomFS image path")
           romfs_image = matches[-1].expanduser().resolve()
-          if not romfs_image.is_file() or romfs_image.stat().st_size == 0:
-              raise SystemExit(f"Separate RomFS image is missing or empty: {romfs_image}")
-          with github_env.open("a", encoding="utf-8") as out:
+          if not romfs_image.is_file():
+              raise SystemExit(f"Separate RomFS image does not exist: {romfs_image}")
+          if romfs_image.stat().st_size == 0:
+              raise SystemExit(f"Separate RomFS image is empty: {romfs_image}")
+
+          with github_env.open("a") as out:
               out.write(f"ROMFS_IMAGE={romfs_image}\n")
           print(f"Verified separate RomFS image: {romfs_image} ({romfs_image.stat().st_size:,} bytes)")
           PY
-          else
-            echo "Single-IPA mode selected: RomFS is bundled inside the IPA; no separate image will be uploaded."
-          fi
 
-      - name: Upload IPA and optional separate RomFS to Google Drive
+      - name: Upload IPA and separate game data to Google Drive
         env:
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
@@ -288,17 +281,12 @@ jobs:
           OUTPUT_FOLDER_ID: ${{ inputs.output_folder_id }}
           DRIVE_FOLDER_ID: ${{ inputs.drive_folder_id }}
           IPA: ${{ runner.temp }}/ANOTHER-CRABS-TREASURE.ipa
-          ROMFS_MODE: ${{ inputs.romfs_mode }}
           ROMFS_IMAGE: ${{ env.ROMFS_IMAGE }}
         run: |
           set -euo pipefail
           test -s "$IPA" || { echo "::error::No IPA was produced"; exit 1; }
-          if [[ "$ROMFS_MODE" == "split" ]]; then
-            test -s "$ROMFS_IMAGE" || { echo "::error::Separate RomFS image is missing or empty"; exit 1; }
-            ls -lh "$IPA" "$ROMFS_IMAGE"
-          else
-            ls -lh "$IPA"
-          fi
+          test -s "$ROMFS_IMAGE" || { echo "::error::Separate RomFS image is missing or empty"; exit 1; }
+          ls -lh "$IPA" "$ROMFS_IMAGE"
           python3 - <<'PY'
           import json
           import os
@@ -412,30 +400,8 @@ jobs:
               print(f"Drive upload complete: {remote_name} (file ID: {result.get('id', 'unknown')})", flush=True)
 
           upload_file(os.environ["IPA"], "ANOTHER-CRABS-TREASURE.ipa")
-          if os.environ.get("ROMFS_MODE") == "split":
-              upload_file(os.environ["ROMFS_IMAGE"], "RomFS.img")
-          elif os.environ.get("ROMFS_MODE") != "single":
-              raise RuntimeError("Unexpected ROMFS_MODE: " + repr(os.environ.get("ROMFS_MODE")))
+          upload_file(os.environ["ROMFS_IMAGE"], "RomFS.img")
           PY
-
-      - name: Report Another Crab's Treasure memory profile
-        if: always()
-        env:
-          GAME_DIR: ${{ runner.temp }}/anothercrabstreasure
-        run: |
-          set -euo pipefail
-          TITLE_ID="0100A21017C42000"
-          PROFILE="nxnative/dm/games/$TITLE_ID/game.tsv"
-          if [[ ! -f "$PROFILE" ]]; then
-            PROFILE="$GAME_DIR/${TITLE_ID}_build/profile/$TITLE_ID/game.tsv"
-          fi
-          if [[ ! -f "$PROFILE" ]]; then
-            echo "No game.tsv profile was produced or found; the build may have stopped before profile generation."
-            exit 0
-          fi
-          echo "Memory profile values:"
-          awk -F '\t' '$1 == "mem_reserve" || $1 == "mem_alias" || $1 == "mem_stack" || $1 == "app_pool" { print $1 " = " $2 }' "$PROFILE"
-          echo "Profile values were not modified by this workflow."
 
       - name: Upload build diagnostics
         if: always()
