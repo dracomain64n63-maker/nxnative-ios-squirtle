@@ -1,10 +1,10 @@
-name: "Majora's Mask (Nintendo 64 – Nintendo Classics) IPA Builder"
+name: "Hello Neighbor IPA Builder"
 
 "on":
   workflow_dispatch:
     inputs:
       drive_folder_id:
-        description: "Google Drive folder ID containing your Nintendo 64 – Nintendo Classics base package and any update/DLC packages"
+        description: "Google Drive folder ID containing Hello Neighbor packages (base game, optional update, optional DLC)"
         required: true
         type: string
       output_folder_id:
@@ -37,9 +37,9 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 360
     env:
-      TITLE_ID: "0100C9A00ECE6000"
-      APP_NAME: "The Legend of Zelda: Majora's Mask"
-      IPA_NAME: "MAJORAS-MASK.ipa"
+      TITLE_ID: "0100FAA00B124000"
+      APP_NAME: "Hello Neighbor"
+      IPA_NAME: "HELLO-NEIGHBOR.ipa"
       ROMFS_NAME: "RomFS.img"
 
     steps:
@@ -130,18 +130,19 @@ jobs:
       - name: Prepare build report clock
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/majora-mask"
-          date +%s > "$RUNNER_TEMP/majora-mask/start-time.txt"
+          mkdir -p "$RUNNER_TEMP/hello-neighbor"
+          date +%s > "$RUNNER_TEMP/hello-neighbor/start-time.txt"
 
-      - name: Download packages and inspect existing Drive outputs
+      - name: Download Hello Neighbor packages and inspect existing Drive outputs
         id: download
         env:
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+          PROD_KEYS: ${{ secrets.PROD_KEYS }}
           DRIVE_FOLDER_ID: ${{ inputs.drive_folder_id }}
           OUTPUT_FOLDER_ID_INPUT: ${{ inputs.output_folder_id }}
-          INPUTS_DIR: ${{ runner.temp }}/majora-mask/game-files
+          INPUTS_DIR: ${{ runner.temp }}/hello-neighbor/game-files
           TITLE_ID: ${{ env.TITLE_ID }}
           IPA_NAME: ${{ env.IPA_NAME }}
           ROMFS_NAME: ${{ env.ROMFS_NAME }}
@@ -151,9 +152,13 @@ jobs:
           set -euo pipefail
           mkdir -p "$INPUTS_DIR"
 
-          for name in GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET GOOGLE_REFRESH_TOKEN DRIVE_FOLDER_ID; do
+          for name in GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET GOOGLE_REFRESH_TOKEN PROD_KEYS DRIVE_FOLDER_ID; do
             test -n "${!name}" || { echo "::error::Missing required secret or input: $name"; exit 1; }
           done
+
+          printf '%s' "$PROD_KEYS" > "$RUNNER_TEMP/prod.keys"
+          chmod 600 "$RUNNER_TEMP/prod.keys"
+          test -s "$RUNNER_TEMP/prod.keys" || { echo "::error::prod.keys was not written"; exit 1; }
 
           "$RUNNER_TEMP/nx-venv/bin/python" - <<'PY'
           import hashlib
@@ -194,24 +199,38 @@ jobs:
               with urllib.request.urlopen(request, timeout=120) as response:
                   return json.load(response)
 
-          def list_folder(folder_id):
-              params = {
-                  "q": "'%s' in parents and trashed=false" % folder_id.replace("'", "\\'"),
-                  "fields": "nextPageToken,files(id,name,size,md5Checksum,mimeType,modifiedTime,appProperties)",
-                  "pageSize": 1000,
-                  "orderBy": "modifiedTime desc",
-                  "supportsAllDrives": "true",
-                  "includeItemsFromAllDrives": "true",
-              }
+          def list_folder(folder_id, recursive=True):
+              # Walk every descendant folder for inputs; output inspection stays in
+              # the selected output folder itself so detection matches upload paths.
+              pending = [folder_id]
+              visited = {folder_id}
               found = []
-              while True:
-                  url = "https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(params)
-                  page = request_json(url)
-                  found.extend(page.get("files", []))
-                  token = page.get("nextPageToken")
-                  if not token:
-                      return found
-                  params["pageToken"] = token
+              while pending:
+                  current_folder = pending.pop(0)
+                  params = {
+                      "q": "'%s' in parents and trashed=false" % current_folder.replace("'", "\\'"),
+                      "fields": "nextPageToken,files(id,name,size,md5Checksum,mimeType,modifiedTime,appProperties)",
+                      "pageSize": 1000,
+                      "orderBy": "modifiedTime desc",
+                      "supportsAllDrives": "true",
+                      "includeItemsFromAllDrives": "true",
+                  }
+                  while True:
+                      url = "https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(params)
+                      page = request_json(url)
+                      for item in page.get("files", []):
+                          if item.get("mimeType") == "application/vnd.google-apps.folder":
+                              child_id = item.get("id")
+                              if recursive and child_id and child_id not in visited:
+                                  visited.add(child_id)
+                                  pending.append(child_id)
+                          else:
+                              found.append(item)
+                      token = page.get("nextPageToken")
+                      if not token:
+                          break
+                      params["pageToken"] = token
+              return found
 
           def download_file(item, destination):
               url = "https://www.googleapis.com/drive/v3/files/%s?alt=media&supportsAllDrives=true" % item["id"]
@@ -275,7 +294,7 @@ jobs:
               print(f"  verified: {size:,} bytes", flush=True)
 
           input_hash = hashlib.sha256(json.dumps(sorted(identities, key=lambda x: (x["name"].lower(), x["sha256"])), sort_keys=True).encode()).hexdigest()
-          output_files = list_folder(output_folder)
+          output_files = list_folder(output_folder, recursive=False)
           romfs_files = [f for f in output_files if f.get("name") == os.environ["ROMFS_NAME"]]
           ipa_files = [f for f in output_files if f.get("name") == os.environ["IPA_NAME"]]
           romfs_metadata_match = any(
@@ -285,6 +304,26 @@ jobs:
               and f.get("appProperties", {}).get("nxnative_build_type") == os.environ["BUILD_TYPE"]
               for f in romfs_files
           )
+          unknown_romfs = [
+              f for f in romfs_files
+              if f.get("appProperties", {}).get("nxnative_title_id") in (None, "")
+          ]
+          other_game_romfs = [
+              f for f in romfs_files
+              if f.get("appProperties", {}).get("nxnative_title_id") not in (None, "", os.environ["TITLE_ID"])
+          ]
+          if os.environ["ROMFS_MODE"] == "split" and unknown_romfs:
+              names = ", ".join(f.get("name", "RomFS.img") for f in unknown_romfs)
+              raise SystemExit(
+                  f"Found untagged {names} in the output folder. Its game cannot be verified, "
+                  "so the workflow will not reuse or overwrite it. Choose a clean, game-specific output folder."
+              )
+          if os.environ["ROMFS_MODE"] == "split" and other_game_romfs:
+              found_ids = ", ".join(sorted({f.get("appProperties", {}).get("nxnative_title_id", "unknown") for f in other_game_romfs}))
+              raise SystemExit(
+                  f"The output folder already contains RomFS.img for another game ({found_ids}); "
+                  "choose a separate output folder for Hello Neighbor."
+              )
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               output.write(f"inputs_hash={input_hash}\n")
@@ -310,21 +349,21 @@ jobs:
         uses: actions/cache/restore@v4
         continue-on-error: true
         with:
-          path: ${{ runner.temp }}/majora-mask/game-files/0100C9A00ECE6000_build
-          key: nxnative-0100C9A00ECE6000-${{ inputs.build_type }}-${{ inputs.romfs_mode }}-${{ steps.download.outputs.inputs_hash }}-${{ steps.source.outputs.commit }}
+          path: ${{ runner.temp }}/hello-neighbor/game-files/0100FAA00B124000_build
+          key: nxnative-0100FAA00B124000-${{ inputs.build_type }}-${{ inputs.romfs_mode }}-${{ steps.download.outputs.inputs_hash }}-${{ steps.source.outputs.commit }}
           restore-keys: |
-            nxnative-0100C9A00ECE6000-${{ inputs.build_type }}-${{ inputs.romfs_mode }}-
+            nxnative-0100FAA00B124000-${{ inputs.build_type }}-${{ inputs.romfs_mode }}-
 
-      - name: Build Majora's Mask IPA
+      - name: Build Hello Neighbor IPA
         id: build-ipa
         working-directory: nxnative
         env:
           BUILD_TYPE: ${{ inputs.build_type }}
           ROMFS_MODE: ${{ inputs.romfs_mode }}
-          GAME_DIR: ${{ runner.temp }}/majora-mask/game-files
-          WORK_DIR: ${{ runner.temp }}/majora-mask/game-files/0100C9A00ECE6000_build
-          IPA_PATH: ${{ runner.temp }}/majora-mask/MAJORAS-MASK.ipa
-          BUILD_LOG: ${{ runner.temp }}/majora-mask/build.log
+          GAME_DIR: ${{ runner.temp }}/hello-neighbor/game-files
+          WORK_DIR: ${{ runner.temp }}/hello-neighbor/game-files/0100FAA00B124000_build
+          IPA_PATH: ${{ runner.temp }}/hello-neighbor/HELLO-NEIGHBOR.ipa
+          BUILD_LOG: ${{ runner.temp }}/hello-neighbor/build.log
           TITLE_ID: ${{ env.TITLE_ID }}
           APP_NAME: ${{ env.APP_NAME }}
         run: |
@@ -425,7 +464,7 @@ jobs:
         id: cache-size
         if: success()
         env:
-          WORK_DIR: ${{ runner.temp }}/majora-mask/game-files/0100C9A00ECE6000_build
+          WORK_DIR: ${{ runner.temp }}/hello-neighbor/game-files/0100FAA00B124000_build
         run: |
           set -euo pipefail
           if [[ ! -d "$WORK_DIR" ]]; then
@@ -448,8 +487,8 @@ jobs:
         uses: actions/cache/save@v4
         continue-on-error: true
         with:
-          path: ${{ runner.temp }}/majora-mask/game-files/0100C9A00ECE6000_build
-          key: nxnative-0100C9A00ECE6000-${{ inputs.build_type }}-${{ inputs.romfs_mode }}-${{ steps.download.outputs.inputs_hash }}-${{ steps.source.outputs.commit }}
+          path: ${{ runner.temp }}/hello-neighbor/game-files/0100FAA00B124000_build
+          key: nxnative-0100FAA00B124000-${{ inputs.build_type }}-${{ inputs.romfs_mode }}-${{ steps.download.outputs.inputs_hash }}-${{ steps.source.outputs.commit }}
 
       - name: Upload IPA and replace existing Drive files
         if: success()
@@ -460,7 +499,7 @@ jobs:
           OUTPUT_FOLDER_ID: ${{ steps.download.outputs.output_folder_id }}
           TITLE_ID: ${{ env.TITLE_ID }}
           IPA_NAME: ${{ env.IPA_NAME }}
-          IPA_PATH: ${{ runner.temp }}/majora-mask/MAJORAS-MASK.ipa
+          IPA_PATH: ${{ runner.temp }}/hello-neighbor/HELLO-NEIGHBOR.ipa
           ROMFS_MODE: ${{ inputs.romfs_mode }}
           ROMFS_NAME: ${{ env.ROMFS_NAME }}
           ROMFS_IMAGE: ${{ steps.build-ipa.outputs.romfs_image }}
@@ -582,9 +621,10 @@ jobs:
                   if tagged_current:
                       target = tagged_current[0]
                   elif untagged:
-                      # Legacy RomFS.img files from the previous workflow had no appProperties.
-                      # Adopt the newest untagged one in this dedicated output folder.
-                      target = untagged[0]
+                      raise RuntimeError(
+                          "The output folder contains an untagged RomFS.img whose game cannot be verified; "
+                          "refusing to overwrite it. Use a clean, game-specific output folder."
+                      )
                   elif tagged_other:
                       raise RuntimeError("The output folder's RomFS.img is tagged for a different game; refusing to replace it.")
                   else:
@@ -734,14 +774,14 @@ jobs:
           ROMFS_METADATA_MATCH: ${{ steps.download.outputs.romfs_metadata_match }}
           EXISTING_IPA_DETECTED: ${{ steps.download.outputs.existing_ipa_detected }}
           INPUTS_HASH: ${{ steps.download.outputs.inputs_hash }}
-          IPA_PATH: ${{ runner.temp }}/majora-mask/MAJORAS-MASK.ipa
+          IPA_PATH: ${{ runner.temp }}/hello-neighbor/HELLO-NEIGHBOR.ipa
           ROMFS_IMAGE: ${{ steps.build-ipa.outputs.romfs_image }}
         run: |
           set -euo pipefail
-          REPORT="$RUNNER_TEMP/majora-mask/build-report.txt"
+          REPORT="$RUNNER_TEMP/hello-neighbor/build-report.txt"
           mkdir -p "$(dirname "$REPORT")"
           START=0
-          [[ -f "$RUNNER_TEMP/majora-mask/start-time.txt" ]] && START="$(cat "$RUNNER_TEMP/majora-mask/start-time.txt")"
+          [[ -f "$RUNNER_TEMP/hello-neighbor/start-time.txt" ]] && START="$(cat "$RUNNER_TEMP/hello-neighbor/start-time.txt")"
           NOW="$(date +%s)"
           DURATION=unknown
           if [[ "$START" =~ ^[0-9]+$ ]]; then DURATION="$((NOW - START)) seconds"; fi
@@ -758,10 +798,10 @@ jobs:
             echo "NXNative build report"
             echo "====================="
             echo "Result: ${BUILD_RESULT:-unknown}"
-            echo "Requested game: The Legend of Zelda: Majora's Mask"
-            echo "NXNative target application: Nintendo 64 – Nintendo Classics"
-            echo "Target title ID: 0100C9A00ECE6000"
-            echo "App label: The Legend of Zelda: Majora's Mask"
+            echo "Requested game: Hello Neighbor"
+            echo "NXNative target application: Hello Neighbor"
+            echo "Target title ID: 0100FAA00B124000"
+            echo "App label: Hello Neighbor"
             echo "Texture path: ${BUILD_TYPE:-unknown}"
             echo "RomFS output mode: ${ROMFS_MODE:-unknown}"
             echo "Detected game package files: ${PACKAGE_COUNT:-not-determined}"
@@ -776,13 +816,13 @@ jobs:
             echo "SDK-wide address-region patches: disabled"
             echo "Increased Memory Limit entitlement: NXNative default behavior retained"
             echo "NXNative game.tsv memory values: unchanged"
-            echo "RomFS reuse note: a standalone Drive RomFS.img is not sufficient for an IPA-only repack. The full NXNative work folder must be restored from the GitHub Actions cache; on a cache miss, NXNative runs the required build stages again."
+            echo "RomFS reuse note: the matching NXNative build workspace is restored from GitHub Actions cache so NXNative can reuse its extracted files, RomFS, and reusable build outputs. The Drive RomFS.img is the separate install image. If the workspace cache is unavailable or the inputs changed, NXNative reruns the stages required by its own fingerprints."
             echo
-            echo "Important compatibility note: Majora's Mask is a title inside the Nintendo 64 – Nintendo Classics application; this is not a standalone Majora's Mask Switch package. The committed profile's documented Mac gameplay test is Donkey Kong 64. Other catalogue titles, including Majora's Mask, are listed as untested, and iOS JIT coverage across the catalogue plus device testing remains open. A successful IPA build does not prove Majora's Mask boots or plays correctly."
-            if [[ "${BUILD_RESULT:-}" != "success" && -f "$RUNNER_TEMP/majora-mask/build.log" ]]; then
+            echo "Important compatibility note: Hello Neighbor is not listed in the NXNative tested-games list checked for this workflow. NXNative will survey the package and may create a provisional profile; this is a best-effort build and the IPA may not boot or play correctly. A successful IPA build does not establish gameplay compatibility."
+            if [[ "${BUILD_RESULT:-}" != "success" && -f "$RUNNER_TEMP/hello-neighbor/build.log" ]]; then
               echo
               echo "Last build-log lines:"
-              tail -n 100 "$RUNNER_TEMP/majora-mask/build.log"
+              tail -n 100 "$RUNNER_TEMP/hello-neighbor/build.log"
             fi
           } > "$REPORT"
 
@@ -793,12 +833,12 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: majoras-mask-build-report-and-logs
+          name: hello-neighbor-build-report-and-logs
           path: |
-            ${{ runner.temp }}/majora-mask/build-report.txt
-            ${{ runner.temp }}/majora-mask/build.log
-            ${{ runner.temp }}/majora-mask/game-files/0100C9A00ECE6000_build/logs/**
-            ${{ runner.temp }}/majora-mask/game-files/0100C9A00ECE6000_build/profile/**
+            ${{ runner.temp }}/hello-neighbor/build-report.txt
+            ${{ runner.temp }}/hello-neighbor/build.log
+            ${{ runner.temp }}/hello-neighbor/game-files/0100FAA00B124000_build/logs/**
+            ${{ runner.temp }}/hello-neighbor/game-files/0100FAA00B124000_build/profile/**
           if-no-files-found: warn
           retention-days: 7
 
