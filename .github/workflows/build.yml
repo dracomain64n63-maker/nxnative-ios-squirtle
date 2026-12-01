@@ -6,6 +6,7 @@ name: "Hello Neighbor IPA Builder"
       drive_folder_id:
         description: "Google Drive folder ID containing Hello Neighbor packages (base game, optional update, optional DLC)"
         required: true
+        default: "1LExt2uDNEFmo_7991harUHSing9xZan4"
         type: string
       output_folder_id:
         description: "Optional Google Drive output folder ID (empty = use the game folder)"
@@ -37,7 +38,6 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 360
     env:
-      TITLE_ID: "0100FAA00B124000"
       APP_NAME: "Hello Neighbor"
       IPA_NAME: "HELLO-NEIGHBOR.ipa"
       ROMFS_NAME: "RomFS.img"
@@ -143,7 +143,6 @@ jobs:
           DRIVE_FOLDER_ID: ${{ inputs.drive_folder_id }}
           OUTPUT_FOLDER_ID_INPUT: ${{ inputs.output_folder_id }}
           INPUTS_DIR: ${{ runner.temp }}/hello-neighbor/game-files
-          TITLE_ID: ${{ env.TITLE_ID }}
           IPA_NAME: ${{ env.IPA_NAME }}
           ROMFS_NAME: ${{ env.ROMFS_NAME }}
           ROMFS_MODE: ${{ inputs.romfs_mode }}
@@ -297,39 +296,10 @@ jobs:
           output_files = list_folder(output_folder, recursive=False)
           romfs_files = [f for f in output_files if f.get("name") == os.environ["ROMFS_NAME"]]
           ipa_files = [f for f in output_files if f.get("name") == os.environ["IPA_NAME"]]
-          romfs_metadata_match = any(
-              f.get("appProperties", {}).get("nxnative_title_id") == os.environ["TITLE_ID"]
-              and f.get("appProperties", {}).get("nxnative_inputs_hash") == input_hash
-              and f.get("appProperties", {}).get("nxnative_romfs_mode") == "split"
-              and f.get("appProperties", {}).get("nxnative_build_type") == os.environ["BUILD_TYPE"]
-              for f in romfs_files
-          )
-          unknown_romfs = [
-              f for f in romfs_files
-              if f.get("appProperties", {}).get("nxnative_title_id") in (None, "")
-          ]
-          other_game_romfs = [
-              f for f in romfs_files
-              if f.get("appProperties", {}).get("nxnative_title_id") not in (None, "", os.environ["TITLE_ID"])
-          ]
-          if os.environ["ROMFS_MODE"] == "split" and unknown_romfs:
-              names = ", ".join(f.get("name", "RomFS.img") for f in unknown_romfs)
-              raise SystemExit(
-                  f"Found untagged {names} in the output folder. Its game cannot be verified, "
-                  "so the workflow will not reuse or overwrite it. Choose a clean, game-specific output folder."
-              )
-          if os.environ["ROMFS_MODE"] == "split" and other_game_romfs:
-              found_ids = ", ".join(sorted({f.get("appProperties", {}).get("nxnative_title_id", "unknown") for f in other_game_romfs}))
-              raise SystemExit(
-                  f"The output folder already contains RomFS.img for another game ({found_ids}); "
-                  "choose a separate output folder for Hello Neighbor."
-              )
-
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               output.write(f"inputs_hash={input_hash}\n")
               output.write(f"package_count={len(packages)}\n")
               output.write(f"romfs_detected={'true' if romfs_files else 'false'}\n")
-              output.write(f"romfs_metadata_match={'true' if romfs_metadata_match else 'false'}\n")
               output.write(f"existing_ipa_detected={'true' if ipa_files else 'false'}\n")
               output.write(f"output_folder_id={output_folder}\n")
 
@@ -339,9 +309,268 @@ jobs:
 
           print(f"Input package fingerprint: {input_hash}")
           print(f"Existing {os.environ['ROMFS_NAME']} found in output folder: {bool(romfs_files)}")
-          print(f"Existing RomFS metadata matches this title ID and input set: {romfs_metadata_match}")
           print(f"Existing IPA found for replacement: {bool(ipa_files)}")
           print("NXNative will classify base game, update, and DLC from package metadata; filenames are not used to assign package roles.")
+          PY
+
+      - name: Detect game Title ID from package metadata
+        id: detect-game
+        env:
+          INPUTS_DIR: ${{ runner.temp }}/hello-neighbor/game-files
+          PROD_KEYS: ${{ runner.temp }}/prod.keys
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/nx-venv/bin/python" - <<'PY'
+          import hashlib
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          repo = Path(os.environ["GITHUB_WORKSPACE"]) / "nxnative"
+          nx = repo / "dm/tools/nx_extract_bin/nx_extract"
+          keys = Path(os.environ["PROD_KEYS"])
+          inputs = Path(os.environ["INPUTS_DIR"])
+          if not nx.is_file() or not os.access(nx, os.X_OK):
+              raise SystemExit(f"NXNative's nx_extract executable is missing or not executable: {nx}")
+          if not keys.is_file() or keys.stat().st_size == 0:
+              raise SystemExit("prod.keys is missing or empty; cannot inspect package metadata")
+
+          source_hash = hashlib.sha256(b"".join(
+              (repo / "dm/tools/nx_extract" / name).read_bytes()
+              for name in ("Program.cs", "nx_extract.csproj")
+          )).hexdigest()[:16]
+          check = subprocess.run([str(nx), "--source-sha"], capture_output=True, text=True)
+          if check.returncode != 0 or check.stdout.strip() != source_hash:
+              raise SystemExit(
+                  "NXNative nx_extract does not match the checked-out source; refusing to infer a Title ID "
+                  f"with an unverified extractor (reported={check.stdout.strip()!r}, expected={source_hash!r})."
+              )
+
+          suffixes = {".nsp", ".xci", ".nsz", ".xcz"}
+          compressed_pair = {".nsz": ".nsp", ".xcz": ".xci"}
+          listing = sorted(
+              (p for p in inputs.iterdir() if p.is_file() and p.suffix.lower() in suffixes),
+              key=lambda p: p.name.lower(),
+          )
+          packages = []
+          for package in listing:
+              if package.stat().st_size == 0:
+                  print(f"Skipping empty package: {package.name}")
+                  continue
+              with package.open("rb") as stream:
+                  header = stream.read(0x104)
+              if header[:4] != b"PFS0" and header[0x100:] != b"HEAD":
+                  print(f"Skipping invalid NSP/XCI header: {package.name}")
+                  continue
+              sibling_suffix = compressed_pair.get(package.suffix.lower())
+              if sibling_suffix and any(
+                  other.suffix.lower() == sibling_suffix and other.stem.lower() == package.stem.lower()
+                  for other in listing
+              ):
+                  print(f"Skipping {package.name}: compressed counterpart is present")
+                  continue
+              packages.append(package)
+
+          if not packages:
+              raise SystemExit("No valid NSP/XCI/NSZ/XCZ packages remain for metadata detection.")
+
+          command = [str(nx), str(keys), "--contents", *(str(p) for p in packages)]
+          result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+          output = result.stdout
+          if result.returncode not in (0, 5):
+              raise SystemExit(
+                  f"nx_extract --contents failed with exit code {result.returncode}:\n" +
+                  "\n".join(output.splitlines()[-50:])
+              )
+
+          metas = {}
+          current = None
+          for line in output.splitlines():
+              match = re.match(r"package (\d+) ", line)
+              if match:
+                  index = int(match.group(1))
+                  if index >= len(packages):
+                      raise SystemExit(f"nx_extract returned an unexpected package index: {index}")
+                  current = index
+                  metas[current] = []
+                  continue
+              if current is None:
+                  continue
+              match = re.match(r"content (\w+) ([0-9a-f]{16}) (\d+)$", line)
+              if match:
+                  metas[current].append((match.group(1), int(match.group(2), 16), int(match.group(3))))
+              elif line.startswith("[RED] "):
+                  metas[current] = line.split(": ", 1)[-1]
+
+          if len(metas) != len(packages):
+              raise SystemExit(
+                  f"nx_extract reported metadata for {len(metas)} of {len(packages)} packages; "
+                  "refusing to guess the game from incomplete metadata.\n" + "\n".join(output.splitlines()[-30:])
+              )
+
+          families = {}
+          kinds = {"Application", "Patch", "AddOnContent"}
+          for index, package in enumerate(packages):
+              records = metas[index]
+              if isinstance(records, str):
+                  print(f"Package metadata could not be read; NXNative will apply its own validation: {package.name}: {records}")
+                  continue
+              for kind, title_id, version in records:
+                  if kind not in kinds:
+                      continue
+                  low = title_id & 0xFFF
+                  if low == 0:
+                      application_id = title_id
+                  elif low == 0x800:
+                      application_id = title_id & ~0xFFF
+                  else:
+                      application_id = (title_id & ~0xFFF) - 0x1000
+                  family = families.setdefault(application_id, {"base": None, "updates": [], "dlc": []})
+                  if low == 0:
+                      family["base"] = package
+                  elif low == 0x800:
+                      family["updates"].append((version, package))
+                  else:
+                      family["dlc"].append((title_id, version, package))
+
+          game_ids = sorted(families)
+          if not game_ids:
+              raise SystemExit("No readable base-game, update, or DLC metadata was found in the supplied packages.")
+          if len(game_ids) != 1:
+              formatted = ", ".join(f"{game_id:016X}" for game_id in game_ids)
+              raise SystemExit(
+                  f"More than one game was detected in the Drive folder ({formatted}). "
+                  "NXNative requires one game per input folder for automatic Title ID selection."
+              )
+
+          detected_id = game_ids[0]
+          family = families[detected_id]
+          if family["base"] is None:
+              raise SystemExit(
+                  f"Detected title ID {detected_id:016X}, but no base-game package was found. "
+                  "Add the base game; updates and DLC alone are not enough for this build."
+              )
+
+          title_id = f"{detected_id:016X}"
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
+              stream.write(f"title_id={title_id}\n")
+              stream.write(f"base_package={family['base'].name}\n")
+              stream.write(f"update_count={len(family['updates'])}\n")
+              stream.write(f"dlc_count={len(family['dlc'])}\n")
+          with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as stream:
+              stream.write(f"NX_TITLE_ID={title_id}\n")
+          print(f"Detected game Title ID from package metadata: {title_id}")
+          print(f"Base game: {family['base'].name}")
+          print(f"Updates detected: {len(family['updates'])}")
+          print(f"DLC detected: {len(family['dlc'])}")
+          print("The build command will omit --title-id so NXNative independently performs its normal automatic selection.")
+          PY
+
+      - name: Validate existing Drive outputs for detected game
+        id: drive-outputs
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+          OUTPUT_FOLDER_ID: ${{ steps.download.outputs.output_folder_id }}
+          TITLE_ID: ${{ steps.detect-game.outputs.title_id }}
+          INPUTS_HASH: ${{ steps.download.outputs.inputs_hash }}
+          IPA_NAME: ${{ env.IPA_NAME }}
+          ROMFS_NAME: ${{ env.ROMFS_NAME }}
+          ROMFS_MODE: ${{ inputs.romfs_mode }}
+          BUILD_TYPE: ${{ inputs.build_type }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/nx-venv/bin/python" - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+
+          token = {"value": None, "time": 0.0}
+          def access_token():
+              if token["value"] and time.time() - token["time"] < 2400:
+                  return token["value"]
+              form = urllib.parse.urlencode({
+                  "client_id": os.environ["GOOGLE_CLIENT_ID"].strip(),
+                  "client_secret": os.environ["GOOGLE_CLIENT_SECRET"].strip(),
+                  "refresh_token": os.environ["GOOGLE_REFRESH_TOKEN"].strip(),
+                  "grant_type": "refresh_token",
+              }).encode()
+              request = urllib.request.Request("https://oauth2.googleapis.com/token", data=form)
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  token["value"] = json.load(response)["access_token"]
+              token["time"] = time.time()
+              return token["value"]
+
+          folder = os.environ["OUTPUT_FOLDER_ID"].strip()
+          title_id = os.environ["TITLE_ID"].strip().upper()
+          if not folder:
+              raise SystemExit("Output folder ID was not resolved")
+          if len(title_id) != 16 or any(ch not in "0123456789ABCDEF" for ch in title_id):
+              raise SystemExit(f"Detected Title ID is invalid: {title_id!r}")
+
+          params = {
+              "q": "'%s' in parents and trashed=false" % folder.replace("'", "\\'"),
+              "fields": "nextPageToken,files(id,name,appProperties,modifiedTime)",
+              "pageSize": 1000,
+              "orderBy": "modifiedTime desc",
+              "supportsAllDrives": "true",
+              "includeItemsFromAllDrives": "true",
+          }
+          files = []
+          while True:
+              url = "https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(params)
+              request = urllib.request.Request(url, headers={"Authorization": "Bearer " + access_token()})
+              with urllib.request.urlopen(request, timeout=120) as response:
+                  page = json.load(response)
+              files.extend(page.get("files", []))
+              next_token = page.get("nextPageToken")
+              if not next_token:
+                  break
+              params["pageToken"] = next_token
+
+          romfs_files = [item for item in files if item.get("name") == os.environ["ROMFS_NAME"]]
+          ipa_files = [item for item in files if item.get("name") == os.environ["IPA_NAME"]]
+          metadata_match = any(
+              item.get("appProperties", {}).get("nxnative_title_id") == title_id
+              and item.get("appProperties", {}).get("nxnative_inputs_hash") == os.environ["INPUTS_HASH"]
+              and item.get("appProperties", {}).get("nxnative_romfs_mode") == "split"
+              and item.get("appProperties", {}).get("nxnative_build_type") == os.environ["BUILD_TYPE"]
+              for item in romfs_files
+          )
+          untagged = [
+              item for item in romfs_files
+              if item.get("appProperties", {}).get("nxnative_title_id") in (None, "")
+          ]
+          other_game = [
+              item for item in romfs_files
+              if item.get("appProperties", {}).get("nxnative_title_id") not in (None, "", title_id)
+          ]
+          if os.environ["ROMFS_MODE"] == "split" and untagged:
+              raise SystemExit(
+                  "Found an untagged RomFS.img in the output folder. Its game cannot be verified, "
+                  "so the workflow will not reuse or overwrite it. Choose a clean, game-specific output folder."
+              )
+          if os.environ["ROMFS_MODE"] == "split" and other_game:
+              found_ids = ", ".join(sorted({item.get("appProperties", {}).get("nxnative_title_id", "unknown") for item in other_game}))
+              raise SystemExit(
+                  f"The output folder already contains RomFS.img for another game ({found_ids}); "
+                  "choose a separate output folder."
+              )
+
+          outputs = Path(os.environ["GITHUB_OUTPUT"])
+          with outputs.open("a", encoding="utf-8") as stream:
+              stream.write(f"romfs_detected={'true' if romfs_files else 'false'}\n")
+              stream.write(f"romfs_metadata_match={'true' if metadata_match else 'false'}\n")
+              stream.write(f"existing_ipa_detected={'true' if ipa_files else 'false'}\n")
+          print(f"Detected game Title ID: {title_id}")
+          print(f"Existing RomFS.img found: {bool(romfs_files)}")
+          print(f"Existing RomFS metadata matches this title/input set: {metadata_match}")
+          print(f"Existing IPA found for replacement: {bool(ipa_files)}")
           PY
 
       - name: Restore NXNative build workspace cache
@@ -349,10 +578,10 @@ jobs:
         uses: actions/cache/restore@v4
         continue-on-error: true
         with:
-          path: ${{ runner.temp }}/hello-neighbor/game-files/0100FAA00B124000_build
-          key: nxnative-0100FAA00B124000-${{ inputs.build_type }}-${{ inputs.romfs_mode }}-${{ steps.download.outputs.inputs_hash }}-${{ steps.source.outputs.commit }}
+          path: ${{ runner.temp }}/hello-neighbor/game-files/nxnative-workspace
+          key: nxnative-${{ steps.detect-game.outputs.title_id }}-${{ inputs.build_type }}-${{ inputs.romfs_mode }}-${{ steps.download.outputs.inputs_hash }}-${{ steps.source.outputs.commit }}
           restore-keys: |
-            nxnative-0100FAA00B124000-${{ inputs.build_type }}-${{ inputs.romfs_mode }}-
+            nxnative-${{ steps.detect-game.outputs.title_id }}-${{ inputs.build_type }}-${{ inputs.romfs_mode }}-
 
       - name: Build Hello Neighbor IPA
         id: build-ipa
@@ -361,10 +590,9 @@ jobs:
           BUILD_TYPE: ${{ inputs.build_type }}
           ROMFS_MODE: ${{ inputs.romfs_mode }}
           GAME_DIR: ${{ runner.temp }}/hello-neighbor/game-files
-          WORK_DIR: ${{ runner.temp }}/hello-neighbor/game-files/0100FAA00B124000_build
+          WORK_DIR: ${{ runner.temp }}/hello-neighbor/game-files/nxnative-workspace
           IPA_PATH: ${{ runner.temp }}/hello-neighbor/HELLO-NEIGHBOR.ipa
           BUILD_LOG: ${{ runner.temp }}/hello-neighbor/build.log
-          TITLE_ID: ${{ env.TITLE_ID }}
           APP_NAME: ${{ env.APP_NAME }}
         run: |
           set -euo pipefail
@@ -401,7 +629,6 @@ jobs:
           "$RUNNER_TEMP/nx-venv/bin/python" scripts/build_ipa_from_nsp.py \
             "$GAME_DIR" \
             -k "$RUNNER_TEMP/prod.keys" \
-            --title-id "$TITLE_ID" \
             --app-name "$APP_NAME" \
             --romfs "$ROMFS_ARG" \
             --keep-extracted \
@@ -464,7 +691,7 @@ jobs:
         id: cache-size
         if: success()
         env:
-          WORK_DIR: ${{ runner.temp }}/hello-neighbor/game-files/0100FAA00B124000_build
+          WORK_DIR: ${{ runner.temp }}/hello-neighbor/game-files/nxnative-workspace
         run: |
           set -euo pipefail
           if [[ ! -d "$WORK_DIR" ]]; then
@@ -487,17 +714,17 @@ jobs:
         uses: actions/cache/save@v4
         continue-on-error: true
         with:
-          path: ${{ runner.temp }}/hello-neighbor/game-files/0100FAA00B124000_build
-          key: nxnative-0100FAA00B124000-${{ inputs.build_type }}-${{ inputs.romfs_mode }}-${{ steps.download.outputs.inputs_hash }}-${{ steps.source.outputs.commit }}
+          path: ${{ runner.temp }}/hello-neighbor/game-files/nxnative-workspace
+          key: nxnative-${{ steps.detect-game.outputs.title_id }}-${{ inputs.build_type }}-${{ inputs.romfs_mode }}-${{ steps.download.outputs.inputs_hash }}-${{ steps.source.outputs.commit }}
 
       - name: Upload IPA and replace existing Drive files
         if: success()
         env:
+          TITLE_ID: ${{ steps.detect-game.outputs.title_id }}
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
           OUTPUT_FOLDER_ID: ${{ steps.download.outputs.output_folder_id }}
-          TITLE_ID: ${{ env.TITLE_ID }}
           IPA_NAME: ${{ env.IPA_NAME }}
           IPA_PATH: ${{ runner.temp }}/hello-neighbor/HELLO-NEIGHBOR.ipa
           ROMFS_MODE: ${{ inputs.romfs_mode }}
@@ -748,14 +975,22 @@ jobs:
 
       - name: Report game profile memory settings
         if: always()
+        env:
+          TITLE_ID: ${{ steps.detect-game.outputs.title_id }}
         run: |
           set -euo pipefail
-          PROFILE="nxnative/dm/games/$TITLE_ID/game.tsv"
+          PROFILE="nxnative/dm/games/${TITLE_ID:-unknown}/game.tsv"
           if [[ -f "$PROFILE" ]]; then
             echo "NXNative profile memory settings (unchanged):"
             awk -F '\t' '$1 == "mem_reserve" || $1 == "mem_alias" || $1 == "mem_stack" || $1 == "app_pool" { print $1 " = " $2 }' "$PROFILE"
           else
-            echo "The checked-out source has no committed profile at $PROFILE."
+            PROFILE="$RUNNER_TEMP/hello-neighbor/game-files/nxnative-workspace/profile/${TITLE_ID:-unknown}/game.tsv"
+            if [[ -f "$PROFILE" ]]; then
+              echo "NXNative generated profile memory settings (unchanged):"
+              awk -F '\t' '$1 == "mem_reserve" || $1 == "mem_alias" || $1 == "mem_stack" || $1 == "app_pool" { print $1 " = " $2 }' "$PROFILE"
+            else
+              echo "No committed or workspace-generated game.tsv profile was found for ${TITLE_ID:-unknown}."
+            fi
           fi
           echo "SDK-wide address-region patches: disabled by this workflow."
           echo "Increased Memory Limit entitlement: NXNative default behavior retained."
@@ -770,12 +1005,13 @@ jobs:
           CACHE_MATCHED_KEY: ${{ steps.build-cache.outputs.cache-matched-key }}
           CACHE_ELIGIBLE: ${{ steps.cache-size.outputs.eligible }}
           PACKAGE_COUNT: ${{ steps.download.outputs.package_count }}
-          ROMFS_DETECTED: ${{ steps.download.outputs.romfs_detected }}
-          ROMFS_METADATA_MATCH: ${{ steps.download.outputs.romfs_metadata_match }}
-          EXISTING_IPA_DETECTED: ${{ steps.download.outputs.existing_ipa_detected }}
+          ROMFS_DETECTED: ${{ steps.drive-outputs.outputs.romfs_detected }}
+          ROMFS_METADATA_MATCH: ${{ steps.drive-outputs.outputs.romfs_metadata_match }}
+          EXISTING_IPA_DETECTED: ${{ steps.drive-outputs.outputs.existing_ipa_detected }}
           INPUTS_HASH: ${{ steps.download.outputs.inputs_hash }}
           IPA_PATH: ${{ runner.temp }}/hello-neighbor/HELLO-NEIGHBOR.ipa
           ROMFS_IMAGE: ${{ steps.build-ipa.outputs.romfs_image }}
+          TARGET_TITLE_ID: ${{ steps.detect-game.outputs.title_id }}
         run: |
           set -euo pipefail
           REPORT="$RUNNER_TEMP/hello-neighbor/build-report.txt"
@@ -800,13 +1036,13 @@ jobs:
             echo "Result: ${BUILD_RESULT:-unknown}"
             echo "Requested game: Hello Neighbor"
             echo "NXNative target application: Hello Neighbor"
-            echo "Target title ID: 0100FAA00B124000"
+            echo "Detected target title ID: ${TARGET_TITLE_ID:-not-detected}"
             echo "App label: Hello Neighbor"
             echo "Texture path: ${BUILD_TYPE:-unknown}"
             echo "RomFS output mode: ${ROMFS_MODE:-unknown}"
             echo "Detected game package files: ${PACKAGE_COUNT:-not-determined}"
             echo "Existing RomFS.img found in Drive: ${ROMFS_DETECTED:-not-determined}"
-            echo "Existing RomFS metadata exactly matches this title/input set: ${ROMFS_METADATA_MATCH:-not-determined}"
+            echo "Existing RomFS metadata exactly matches the detected title/input set: ${ROMFS_METADATA_MATCH:-not-determined}"
             echo "Existing IPA found for replacement: ${EXISTING_IPA_DETECTED:-not-determined}"
             echo "GitHub build-workspace cache: $CACHE_STATUS"
             echo "Input fingerprint: ${INPUTS_HASH:-not-determined}"
@@ -837,8 +1073,8 @@ jobs:
           path: |
             ${{ runner.temp }}/hello-neighbor/build-report.txt
             ${{ runner.temp }}/hello-neighbor/build.log
-            ${{ runner.temp }}/hello-neighbor/game-files/0100FAA00B124000_build/logs/**
-            ${{ runner.temp }}/hello-neighbor/game-files/0100FAA00B124000_build/profile/**
+            ${{ runner.temp }}/hello-neighbor/game-files/nxnative-workspace/logs/**
+            ${{ runner.temp }}/hello-neighbor/game-files/nxnative-workspace/profile/**
           if-no-files-found: warn
           retention-days: 7
 
