@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A target frame rate the game steps by, found in main by the code that reads and sets it, without a build ID: patch_nso.py writes its place into main's fixups (FPS_TARGET_PTR, the
 global pointer's offset, and FPS_TARGET_FIELD, the field's offset in the object it points to), and the host writes the profile's fps_target there (hle_fpslock.c).
-The field is an int32 frame rate in an object a global points to. Its readers load it into a float register, convert it and divide 60.0 by it: the vsyncs one frame stands for, by which
+For an int32 frame rate, readers load it into a float register, convert it and divide 60.0 by it: the vsyncs one frame stands for, by which
 they step the game (ldr sN, [xB, #F]; scvtf sC, sN; fdiv sD, s60, sC, the 60.0 made by movz wK, #0x4270, lsl #16 and fmov). The game sets it with an immediate 30 or 60 (str wK, [xB, #F]).
 The object's address is loaded from the global each time: ldr xB, [xA], xA made by adrp + add (the global) or adrp + ldr (its GOT slot, the module's relative relocations applied).
 A field with at least MIN_READERS such readers and a store of 30 is the target; exactly one must be, or nothing is written (two give a [RED] line).
@@ -170,6 +170,194 @@ def find_re_engine(img, text_end, data_off):
     return ptr, field, f'RE Engine MaxFps at [{ptr:#x}]+{field:#x}'
 
 
+def find_hedgehog_engine(img, text_end, data_off, data_end):
+    """Find the Hedgehog Engine 2 frame clock through its settings writer and resolution budget reader."""
+    word = struct.Struct('<I')
+    global_of = globals_of(img)
+    # The frame-clock reset copies its mode and FPS from the settings object, then starts a new timing sample.
+    resets = (
+        (struct.pack('<3I', 0x39407008, 0x39004268, 0xb9401808), 19, 0xb9000268, 0xb9014668),  # copy FPS bits through w8
+        (struct.pack('<3I', 0x39407268, 0x39004288, 0xbd401a60), 20, 0xbd000280, 0xbd014680),  # copy FPS through s0
+    )
+    settings = set()
+    for reset, base, store_fps, store_sample in resets:
+        for at in _sites(img, reset, text_end):
+            store = at + len(reset)
+            if store + 8 > text_end: continue
+            rate, measured = struct.unpack_from('<II', img, store)
+            if rate & 0xffc003ff != store_fps or measured != store_sample: continue
+            ptr = global_of(store, base)
+            if ptr is not None and data_off <= ptr <= data_end - 8 and ptr % 8 == 0:
+                settings.add((ptr, (rate >> 10 & 0xfff) * 4))
+    # Dynamic resolution uses 1000 * (1 / FPS) from the same clock. The scheduler uses 1 / FPS for its wait and simulation step.
+    # The compiler schedules the reciprocal, multiply and zero comparison differently in the two observed forms.
+    budgets = (
+        struct.pack('<8I', 0x1e2e1002, 0x1e231844, 0x52a88f48, 0x1e270105, 0x528aaac8, 0x72a830a8, 0x1e250884, 0x1e202068),
+        struct.pack('<9I', 0x52a88f48, 0x1e270105, 0x528aaac8, 0x72a830a8, 0x1e231844, 0x1e202068, 0x1e270103, 0x1e250884, 0x1e23cc83),
+    )
+    candidates = set()
+    if settings:
+        for budget in budgets:
+            for at in _sites(img, budget, text_end):
+                load_at = at - 4
+                if load_at < 0: continue
+                load, = word.unpack_from(img, load_at)
+                if load & 0xffc003ff != 0xbd400103: continue  # ldr s3,[x8,#FPS]
+                clock = global_of(load_at, 8), (load >> 10 & 0xfff) * 4
+                if clock in settings: candidates.add(clock)
+    if len(candidates) > 1: return None, None, '[RED] multiple Hedgehog Engine 2 frame clocks'
+    if not candidates: return None, None, ''
+    ptr, field = candidates.pop()
+    return ptr, field, f'Hedgehog Engine 2 frame clock at [{ptr:#x}]+{field:#x}'
+
+
+def find_float(img, text_end, data_off, data_end):
+    ptr, field, why = find_re_engine(img, text_end, data_off)
+    return (ptr, field, why) if why else find_hedgehog_engine(img, text_end, data_off, data_end)
+
+
+def liquid_render_limit(img, text_end):
+    """Find Liquid Engine's two immediate loads of the same pre-present period."""
+    import nso_match
+    import nso_syms
+
+    # Compare the elapsed milliseconds to 33.333332f, then use the same value
+    # to compute the remaining whole milliseconds for usleep. The branch skips
+    # the entire sleep, and both paths continue to RenderingDeviceNvn::Present.
+    wait = struct.pack('<14I', 0x528aaaa8, 0x72a840a8, 0x1e624000, 0x1e210800, 0x1e270101,
+                       0x1e212000, 0x5400012a, 0x528aaaa9, 0x72a840a9, 0x1e270121,
+                       0x52807d08, 0x1e203820, 0x1e390009, 0x1b087d20)
+    if img.find(wait, 0, text_end) < 0:
+        return ()
+    symbols = nso_syms.defined(img)
+    start, size = symbols.get('_ZN14LiquidRenderer17_OnProcessMessageEP13MessageHeader', (0, 0))
+    present, present_size = symbols.get('_ZN18RenderingDeviceNvn7PresentEP8RDWindow', (0, 0))
+    if (start | present) & 3 or not (0 < start < start + size <= text_end and 0 < present < present + present_size <= text_end):
+        return ()
+    sites = list(_sites(img[start:start + size], wait, size))
+    if len(sites) != 1:
+        return ()
+    at = start + sites[0]
+    sleep = at + len(wait)
+    if sleep + 12 > start + size:
+        return ()
+    sleep_call, load_window, present_call = struct.unpack_from('<3I', img, sleep)
+
+    def called_from(pc, word):
+        if word & 0xfc000000 == 0x94000000:
+            return pc + 4 * ((word & 0x1ffffff) - (word & 0x2000000))
+
+    sleep_target = called_from(sleep, sleep_call)
+    # The window argument loads into x0. Its field offset can vary by layout.
+    if sleep_target is None or load_window & 0xffc0001f != 0xf9400000 or called_from(sleep + 8, present_call) != present:
+        return ()
+    try:
+        if nso_match.Image(img, text_end)._plt_import(sleep_target) == 'usleep':
+            return at, at + 0x1c
+    except nso_match.MatchError:
+        pass
+    return ()
+
+
+def level5_live_interval(img, text_end, ro_off, data_off, image_end):
+    """Find the live byte that controls Level-5's frame wait and NVN present interval.
+
+    Yo-kai Gakuen Y 4.0.0 reads it again each frame. The base game's startup
+    caches its wait period, so it cannot take the same live override.
+    """
+    import nso_match
+    import nso_syms
+
+    # Load the live interval and wait-enable flag, save the interval for the
+    # next present, and wait for 15 ms + (interval - 1) / 60 seconds.
+    wait = struct.pack('<25I', 0xb9008fe9, 0x34000448, 0x4eac1d8a, 0x34000409,
+                       0x51000528, 0x1e230100, 0x2d4d07e2, 0x1e210801, 0x1e2b3920,
+                       0x1e222821, 0x1e212000, 0x4eac1d8a, 0x540002e5, 0x1e203820,
+                       0x1e22c00a, 0xfd4013e0, 0x1e600940, 0x1e790008, 0x340000c8,
+                       0x2a0803e8, 0x52884809, 0x72a001e9, 0x9b097d00, 0x14000002,
+                       0xaa1603e0)
+    if img.find(wait, 0, text_end) < 0:
+        return None
+    start, size = nso_syms.defined(img).get('nnMain', (0, 0))
+    end = start + size
+    if not 0 < start < end <= text_end:
+        return None
+
+    def word(at):
+        return struct.unpack_from('<I', img, at)[0]
+
+    def address(at, low, opcode, scale=1):
+        hi, lo = word(at), word(low)
+        if hi & 0x9f00001f == 0x90000008 and lo & 0xffc003ff == opcode:
+            return adrp_page(hi, at) + ((lo >> 10) & 0xfff) * scale
+        return None
+
+    sites = [start + at for at in _sites(img[start:end], wait, size)]
+    if len(sites) != 1:
+        return None
+    live = sites[0] - 0x3c
+    if live < start or sites[0] + 0x8c > end:
+        return None
+    interval = address(live, live + 4, 0x91000108)  # adrp/add x8, then ldrb from x8
+    if interval is None or not data_off <= interval < min(image_end - 1, 1 << 32):
+        return None
+    # Follow w9 from the byte read to the stack slot used by the wait and
+    # present. Only address immediates in the intervening instructions vary.
+    if struct.unpack_from('<5I', img, live + 8) != (0x1e624009, 0xfd000920, 0xaa0803e9, 0x39400508, 0x39400129):
+        return None
+    masks = (0xffffffff, 0x9f00001f, 0x9f00001f, 0xffc003ff, 0xffffffff,
+             0x9f00001f, 0x9f00001f, 0xffc003ff)
+    expected = (0x4eac1d8a, 0x90000013, 0x90000015, 0x910002b5, 0x12800017,
+                0x90000018, 0x9000001b, 0x9100037b)
+    if tuple(w & m for w, m in zip(struct.unpack_from('<8I', img, live + 0x1c), masks)) != expected:
+        return None
+
+    def offsets(opcodes):
+        raw = struct.pack('<' + 'I' * len(opcodes), *opcodes)
+        return [start + at for at in _sites(img[start:live], raw, live - start)]
+
+    initial = offsets((0xb9008fe8,))   # nnMain's initial copy of the interval
+    # The object's virtual call takes the interval in w1 and measured elapsed
+    # seconds in d0. Check the slot-to-argument path, allowing field offsets.
+    present = offsets((0xf9404508, 0x2a1303e1, 0xd63f0100))
+    if (len(initial) != 1 or initial[0] < start + 8
+            or address(initial[0] - 8, initial[0] - 4, 0x39400108) != interval
+            or len(present) != 1 or present[0] < start + 0x38):
+        return None
+    before = struct.unpack_from('<14I', img, present[0] - 0x38)
+    masks = (0xffffffff, 0xffc003ff, 0xffffffff, 0xfc000000, 0xffc003ff, 0xffffffff, 0xffc003ff,
+             0xffffffff, 0xffc003ff, 0xffffffff, 0xffc003ff, 0xffc003ff, 0xffffffff, 0xffc003ff)
+    expected = (0xb9408fe8, 0xf94002d5, 0x12001d13, 0x94000000, 0xf94002a8, 0xcb080008, 0xf90002a0,
+                0x9e630100, 0xfd400301, 0x1e600820, 0xfd0002a0, 0xf94002c0, 0xf9400008, 0xfd000000)
+    if tuple(w & m for w, m in zip(before, masks)) != expected:
+        return None
+
+    # Verify the two period literals and the calls that implement the wait.
+    for store, back, load, literal in ((0xbd006be0, 12, 0xbd400100, 0x3c75c290),
+                                       (0xbd006fe9, 0xa4, 0xbd400109, 0x3c888889)):
+        loc = offsets((store,))
+        if len(loc) != 1 or loc[0] < start + back:
+            return None
+        addr = address(loc[0] - back, loc[0] - back + 4, load, 4)
+        if addr is None or not ro_off <= addr <= data_off - 4 or word(addr) != literal:
+            return None
+    sleep = sites[0] + len(wait)
+    try:
+        module = nso_match.Image(img, text_end)
+        tick = '_ZN2nn2os13GetSystemTickEv'
+        for at, name in ((sleep, '_ZN2nn2os11SleepThreadENS_8TimeSpanE'),
+                         (sleep + 4, tick), (present[0] - 0x2c, tick)):
+            inst = word(at)
+            if inst & 0xfc000000 != 0x94000000:
+                return None
+            target = at + 4 * ((inst & 0x1ffffff) - (inst & 0x2000000))
+            if module._plt_import(target) != name:
+                return None
+    except nso_match.MatchError:
+        return None
+    return interval
+
+
 def _sites(img, pattern, end):
     at = img.find(pattern, 0, end)
     while at >= 0:
@@ -184,6 +372,6 @@ if __name__ == '__main__':
         try: m = nso.read(path)
         except nso.Error as e: print(f'{path}\t-\t{e}'); continue
         img = bytes(m.image)
-        g, f, why = find_re_engine(img, m.text_end, m.segments[2][0])
+        g, f, why = find_float(img, m.text_end, m.segments[2][0], len(img) + m.bss)
         if not why: g, f, why = find(img, m.text_end, m.segments[1][0], m.segments[2][0])
         print(f'{path}\t{m.build_id[:16].hex()}\t{why}')
