@@ -1,12 +1,11 @@
-name: "Another Crab's Treasure IPA Builder"
+name: "Universal NXNative IPA Builder"
 
 "on":
   workflow_dispatch:
     inputs:
       drive_folder_id:
-        description: "Google Drive folder ID containing Another Crab's Treasure packages (base game, optional update, optional DLC)"
+        description: "Google Drive folder ID containing one game (base package plus optional updates and DLC)"
         required: true
-        default: "18124_i299D2QXonyJQ5uLWyu09GWjKxM"
         type: string
       output_folder_id:
         description: "Optional Google Drive output folder ID (empty = use the game folder)"
@@ -19,8 +18,8 @@ name: "Another Crab's Treasure IPA Builder"
         required: true
         default: no-bc
         options:
-          - no-bc
           - bc
+          - no-bc
       romfs_mode:
         description: "Keep game data in the IPA or output a separate RomFS.img"
         type: choice
@@ -38,12 +37,10 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 360
     env:
-      APP_NAME: "Another Crab's Treasure"
-      IPA_NAME: "ANOTHER-CRABS-TREASURE.ipa"
       ROMFS_NAME: "RomFS.img"
 
     steps:
-      - name: Check out NXNative (BC)
+      - name: Check out NXNative BC
         if: inputs.build_type == 'bc'
         uses: actions/checkout@v4
         with:
@@ -51,7 +48,7 @@ jobs:
           ref: e693bb8993ba4ee081d662b720227b12587cfbf0
           path: nxnative
 
-      - name: Check out NXNative (No-BC)
+      - name: Check out NXNative No-BC
         if: inputs.build_type == 'no-bc'
         uses: actions/checkout@v4
         with:
@@ -83,8 +80,8 @@ jobs:
           if "MATCH_CUTS = {'sdk': [" not in source:
               raise SystemExit("Unexpected sdk_patches.py layout; refusing to assume the address-space patch rules were disabled")
 
-          # This workflow disables SDK-wide node-area/address-region alignment patches.
-          # The dedicated Another Crab's Treasure profile override is applied in its own step.
+          # This workflow does not use the SDK-wide node-area or address-region
+          # alignment patches. Game-specific profile values remain unchanged.
           source += "\n\n# Workflow-local override: disable SDK-wide address-region modifications.\nMATCH_CUTS = {}\n"
           path.write_text(source, encoding="utf-8")
 
@@ -130,10 +127,10 @@ jobs:
       - name: Prepare build report clock
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/another-crabs-treasure"
-          date +%s > "$RUNNER_TEMP/another-crabs-treasure/start-time.txt"
+          mkdir -p "$RUNNER_TEMP/nxnative-universal"
+          date +%s > "$RUNNER_TEMP/nxnative-universal/start-time.txt"
 
-      - name: Download Another Crab's Treasure packages and inspect existing Drive outputs
+      - name: Download game packages from Google Drive and inspect existing outputs
         id: download
         env:
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
@@ -142,8 +139,7 @@ jobs:
           PROD_KEYS: ${{ secrets.PROD_KEYS }}
           DRIVE_FOLDER_ID: ${{ inputs.drive_folder_id }}
           OUTPUT_FOLDER_ID_INPUT: ${{ inputs.output_folder_id }}
-          INPUTS_DIR: ${{ runner.temp }}/another-crabs-treasure/game-files
-          IPA_NAME: ${{ env.IPA_NAME }}
+          INPUTS_DIR: ${{ runner.temp }}/nxnative-universal/game-files
           ROMFS_NAME: ${{ env.ROMFS_NAME }}
           ROMFS_MODE: ${{ inputs.romfs_mode }}
           BUILD_TYPE: ${{ inputs.build_type }}
@@ -183,8 +179,12 @@ jobs:
                   "grant_type": "refresh_token",
               }).encode()
               request = urllib.request.Request("https://oauth2.googleapis.com/token", data=form)
-              with urllib.request.urlopen(request, timeout=60) as response:
-                  TOKEN["value"] = json.load(response)["access_token"]
+              try:
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      TOKEN["value"] = json.load(response)["access_token"]
+              except urllib.error.HTTPError as error:
+                  print(f"GOOGLE OAUTH TOKEN ERROR {error.code}: {error.read().decode('utf-8', 'replace')}", flush=True)
+                  raise
               TOKEN["time"] = time.time()
               return TOKEN["value"]
 
@@ -195,8 +195,12 @@ jobs:
                   data = json.dumps(body).encode()
                   headers["Content-Type"] = "application/json; charset=UTF-8"
               request = urllib.request.Request(url, data=data, headers=headers, method=method)
-              with urllib.request.urlopen(request, timeout=120) as response:
-                  return json.load(response)
+              try:
+                  with urllib.request.urlopen(request, timeout=120) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as error:
+                  print(f"GOOGLE DRIVE API ERROR {error.code}: {error.read().decode('utf-8', 'replace')}", flush=True)
+                  raise
 
           def list_folder(folder_id, recursive=True):
               # Walk every descendant folder for inputs; output inspection stays in
@@ -295,12 +299,11 @@ jobs:
           input_hash = hashlib.sha256(json.dumps(sorted(identities, key=lambda x: (x["name"].lower(), x["sha256"])), sort_keys=True).encode()).hexdigest()
           output_files = list_folder(output_folder, recursive=False)
           romfs_files = [f for f in output_files if f.get("name") == os.environ["ROMFS_NAME"]]
-          ipa_files = [f for f in output_files if f.get("name") == os.environ["IPA_NAME"]]
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               output.write(f"inputs_hash={input_hash}\n")
               output.write(f"package_count={len(packages)}\n")
               output.write(f"romfs_detected={'true' if romfs_files else 'false'}\n")
-              output.write(f"existing_ipa_detected={'true' if ipa_files else 'false'}\n")
+              output.write("existing_ipa_detected=checked-after-title-detection\n")
               output.write(f"output_folder_id={output_folder}\n")
 
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
@@ -309,16 +312,15 @@ jobs:
 
           print(f"Input package fingerprint: {input_hash}")
           print(f"Existing {os.environ['ROMFS_NAME']} found in output folder: {bool(romfs_files)}")
-          print(f"Existing IPA found for replacement: {bool(ipa_files)}")
+          print("Existing IPA selection will be checked by detected Title ID after metadata detection.")
           print("NXNative will classify base game, update, and DLC from package metadata; filenames are not used to assign package roles.")
           PY
 
-      - name: Detect game Title ID from package metadata
+      - name: Detect game and package roles from metadata
         id: detect-game
         env:
-          INPUTS_DIR: ${{ runner.temp }}/another-crabs-treasure/game-files
+          INPUTS_DIR: ${{ runner.temp }}/nxnative-universal/game-files
           PROD_KEYS: ${{ runner.temp }}/prod.keys
-          EXPECTED_TITLE_ID: "0100A21017C42000"
         run: |
           set -euo pipefail
           "$RUNNER_TEMP/nx-venv/bin/python" - <<'PY'
@@ -454,12 +456,6 @@ jobs:
               )
 
           title_id = f"{detected_id:016X}"
-          expected_id = os.environ["EXPECTED_TITLE_ID"].strip().upper()
-          if title_id != expected_id:
-              raise SystemExit(
-                  f"This workflow is for Another Crab's Treasure ({expected_id}), "
-                  f"but the supplied packages identify {title_id}. Check the Google Drive input folder."
-              )
           with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
               stream.write(f"title_id={title_id}\n")
               stream.write(f"base_package={family['base'].name}\n")
@@ -483,7 +479,6 @@ jobs:
           OUTPUT_FOLDER_ID: ${{ steps.download.outputs.output_folder_id }}
           TITLE_ID: ${{ steps.detect-game.outputs.title_id }}
           INPUTS_HASH: ${{ steps.download.outputs.inputs_hash }}
-          IPA_NAME: ${{ env.IPA_NAME }}
           ROMFS_NAME: ${{ env.ROMFS_NAME }}
           ROMFS_MODE: ${{ inputs.romfs_mode }}
           BUILD_TYPE: ${{ inputs.build_type }}
@@ -541,7 +536,7 @@ jobs:
               params["pageToken"] = next_token
 
           romfs_files = [item for item in files if item.get("name") == os.environ["ROMFS_NAME"]]
-          ipa_files = [item for item in files if item.get("name") == os.environ["IPA_NAME"]]
+          ipa_files = [item for item in files if item.get("name", "").lower().endswith(".ipa") and item.get("appProperties", {}).get("nxnative_title_id") == title_id]
           metadata_match = any(
               item.get("appProperties", {}).get("nxnative_title_id") == title_id
               and item.get("appProperties", {}).get("nxnative_inputs_hash") == os.environ["INPUTS_HASH"]
@@ -585,17 +580,17 @@ jobs:
         uses: actions/cache/restore@v4
         continue-on-error: true
         with:
-          path: ${{ runner.temp }}/another-crabs-treasure/game-files/nxnative-workspace
+          path: ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace
           key: nxnative-${{ steps.detect-game.outputs.title_id }}-${{ inputs.build_type }}-${{ inputs.romfs_mode }}-${{ steps.download.outputs.inputs_hash }}-${{ steps.source.outputs.commit }}
           restore-keys: |
             nxnative-${{ steps.detect-game.outputs.title_id }}-${{ inputs.build_type }}-${{ inputs.romfs_mode }}-
 
-      - name: Apply Another Crab's Treasure memory profile override
-        id: memory-profile
+      - name: Apply Another Crab's Treasure memory profile (only for its Title ID)
+        if: steps.detect-game.outputs.title_id == '0100A21017C42000'
         env:
           TITLE_ID: ${{ steps.detect-game.outputs.title_id }}
-          GAME_DIR: ${{ runner.temp }}/another-crabs-treasure/game-files
-          WORK_DIR: ${{ runner.temp }}/another-crabs-treasure/game-files/nxnative-workspace
+          GAME_DIR: ${{ runner.temp }}/nxnative-universal/game-files
+          WORK_DIR: ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace
         run: |
           set -euo pipefail
           "$RUNNER_TEMP/nx-venv/bin/python" - <<'PY'
@@ -603,39 +598,31 @@ jobs:
           from pathlib import Path
 
           title_id = os.environ["TITLE_ID"].strip().upper()
-          expected_id = "0100A21017C42000"
-          if title_id != expected_id:
-              raise SystemExit(f"Refusing to apply Another Crab's Treasure memory settings to {title_id}")
-
+          if title_id != "0100A21017C42000":
+              raise SystemExit("Refusing to apply Another Crab's Treasure memory values to another game.")
           repo = Path(os.environ["GITHUB_WORKSPACE"]) / "nxnative"
           source_path = repo / "dm/games/profile_guess.py"
           if not source_path.is_file():
               raise SystemExit(f"NXNative profile source is missing: {source_path}")
-
           source = source_path.read_text(encoding="utf-8")
           required = ("def guess(F, hooks=None):", "def heap_signals(log, g):")
           missing = [item for item in required if item not in source]
           if missing:
-              raise SystemExit("Unexpected NXNative profile_guess.py layout; missing: " + ", ".join(missing))
-
+              raise SystemExit("Unexpected profile_guess.py layout; refusing unsafe patch: " + ", ".join(missing))
           marker = "# WORKFLOW_ACT_MEMORY_PROFILE_OVERRIDE_V1"
           if marker not in source:
               source += (
-                  "\n\n# WORKFLOW_ACT_MEMORY_PROFILE_OVERRIDE_V1\n"
-                  "# This workflow is dedicated to Another Crab's Treasure (0100A21017C42000).\n"
-                  "# Apply the requested profile values during provisional-profile generation.\n"
+                  "\n\n" + marker + "\n"
                   "_NX_ACT_ORIGINAL_GUESS = guess\n"
                   "def guess(F, hooks=None):\n"
                   "    profile = _NX_ACT_ORIGINAL_GUESS(F, hooks)\n"
-                  "    profile[\"mem_reserve\"] = (\"0x200000000\", \"workflow override for Another Crab's Treasure\")\n"
-                  "    profile[\"mem_alias\"] = (\"0x1d8000000\", \"workflow override for Another Crab's Treasure\")\n"
+                  "    profile['mem_reserve'] = ('0x200000000', 'ACT tested workflow profile')\n"
+                  "    profile['mem_alias'] = ('0x1d8000000', 'ACT tested workflow profile')\n"
                   "    return profile\n\n"
-                  "# Prevent heap-check profile rewriting of these four memory keys.\n"
                   "_NX_ACT_ORIGINAL_HEAP_SIGNALS = heap_signals\n"
                   "def heap_signals(log, g):\n"
                   "    changes = _NX_ACT_ORIGINAL_HEAP_SIGNALS(log, g)\n"
-                  "    for key in (\"mem_reserve\", \"mem_alias\", \"mem_stack\", \"app_pool\"):\n"
-                  "        changes.pop(key, None)\n"
+                  "    for key in ('mem_reserve', 'mem_alias', 'mem_stack', 'app_pool'): changes.pop(key, None)\n"
                   "    return changes\n"
               )
               compile(source, str(source_path), "exec")
@@ -643,15 +630,10 @@ jobs:
           else:
               compile(source, str(source_path), "exec")
 
-          values = {
-              "mem_reserve": "0x200000000",
-              "mem_alias": "0x1d8000000",
-          }
-
-          def patch_game_tsv(path: Path) -> None:
+          values = {"mem_reserve": "0x200000000", "mem_alias": "0x1d8000000"}
+          def patch_profile(path):
               lines = path.read_text(encoding="utf-8").splitlines()
-              output = []
-              seen = set()
+              result, seen = [], set()
               for line in lines:
                   fields = line.split("\t")
                   key = fields[0] if fields else ""
@@ -662,25 +644,24 @@ jobs:
                           fields.append("")
                       fields[1] = values[key]
                       if len(fields) >= 3:
-                          fields[2] = "workflow override for Another Crab's Treasure"
+                          fields[2] = "ACT tested workflow profile"
                       else:
-                          fields.append("workflow override for Another Crab's Treasure")
-                      output.append("\t".join(fields))
+                          fields.append("ACT tested workflow profile")
+                      result.append("\t".join(fields))
                       seen.add(key)
                   else:
-                      output.append(line)
+                      result.append(line)
               for key, value in values.items():
                   if key not in seen:
-                      output.append(f"{key}\t{value}\tworkflow override for Another Crab's Treasure")
-              path.write_text("\n".join(output) + "\n", encoding="utf-8")
-
-              check = {}
+                      result.append(f"{key}\t{value}\tACT tested workflow profile")
+              path.write_text("\n".join(result) + "\n", encoding="utf-8")
+              actual = {}
               for line in path.read_text(encoding="utf-8").splitlines():
                   fields = line.split("\t")
                   if len(fields) >= 2 and fields[0] in values:
-                      check[fields[0]] = fields[1].strip().lower()
+                      actual[fields[0]] = fields[1].strip().lower()
               for key, value in values.items():
-                  if check.get(key) != value:
+                  if actual.get(key) != value:
                       raise SystemExit(f"Could not apply {key}={value} in {path}")
 
           candidates = [
@@ -691,30 +672,25 @@ jobs:
           patched = []
           for profile in candidates:
               if profile.is_file():
-                  patch_game_tsv(profile)
+                  patch_profile(profile)
                   patched.append(str(profile))
-
-          print(f"NXNative profile source patched: {source_path}")
-          print("Profile generation will set mem_reserve=0x200000000 and mem_alias=0x1d8000000.")
-          print("NXNative heap-check rewrites for mem_reserve, mem_alias, mem_stack, and app_pool are blocked.")
-          if patched:
-              for profile in patched:
-                  print(f"Updated existing profile without changing mem_stack or app_pool: {profile}")
-          else:
-              print("No existing game.tsv was present; the patched profile generator will create the requested values.")
+          print("Another Crab's Treasure-only profile values:")
+          print("  mem_reserve = 0x200000000")
+          print("  mem_alias   = 0x1d8000000")
+          print("  mem_stack and app_pool are left unchanged.")
+          print("Existing profiles patched: " + (", ".join(patched) if patched else "none; profile_guess.py will apply these when generating the provisional profile"))
           PY
 
-      - name: Build Another Crab's Treasure IPA
+      - name: Build detected game IPA
         id: build-ipa
         working-directory: nxnative
         env:
           BUILD_TYPE: ${{ inputs.build_type }}
           ROMFS_MODE: ${{ inputs.romfs_mode }}
-          GAME_DIR: ${{ runner.temp }}/another-crabs-treasure/game-files
-          WORK_DIR: ${{ runner.temp }}/another-crabs-treasure/game-files/nxnative-workspace
-          IPA_PATH: ${{ runner.temp }}/another-crabs-treasure/ANOTHER-CRABS-TREASURE.ipa
-          BUILD_LOG: ${{ runner.temp }}/another-crabs-treasure/build.log
-          APP_NAME: ${{ env.APP_NAME }}
+          GAME_DIR: ${{ runner.temp }}/nxnative-universal/game-files
+          WORK_DIR: ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace
+          IPA_PATH: ${{ runner.temp }}/nxnative-universal/game-output.ipa
+          BUILD_LOG: ${{ runner.temp }}/nxnative-universal/build.log
         run: |
           set -euo pipefail
           mkdir -p "$GAME_DIR" "$WORK_DIR" "$(dirname "$IPA_PATH")"
@@ -750,7 +726,7 @@ jobs:
           "$RUNNER_TEMP/nx-venv/bin/python" scripts/build_ipa_from_nsp.py \
             "$GAME_DIR" \
             -k "$RUNNER_TEMP/prod.keys" \
-            --app-name "$APP_NAME" \
+            --allow-other-metal \
             --romfs "$ROMFS_ARG" \
             --keep-extracted \
             --work-dir "$WORK_DIR" \
@@ -778,6 +754,41 @@ jobs:
           except zipfile.BadZipFile as error:
               raise SystemExit(f"IPA is not a valid ZIP archive: {error}")
           print(f"Validated IPA archive: {ipa} ({ipa.stat().st_size:,} bytes)")
+          PY
+
+          # NXNative's default app label comes from the base package's control metadata.
+          # Read the built app's Info.plist so filenames are metadata-derived, not guessed.
+          "$RUNNER_TEMP/nx-venv/bin/python" - "$IPA_PATH" "$GITHUB_OUTPUT" <<'PY'
+          import plistlib
+          import re
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          ipa_path = Path(sys.argv[1])
+          output_path = Path(sys.argv[2])
+          labels = []
+          with zipfile.ZipFile(ipa_path) as archive:
+              for member in archive.namelist():
+                  if member.startswith("Payload/") and member.endswith(".app/Info.plist"):
+                      info = plistlib.loads(archive.read(member))
+                      label = (info.get("CFBundleDisplayName") or info.get("CFBundleName") or "").strip()
+                      if label:
+                          labels.append(label)
+          if len(labels) != 1:
+              raise SystemExit(f"Expected exactly one app display name in the IPA; found {labels!r}")
+          game_name = labels[0]
+          game_name = " ".join(game_name.split())
+          safe_name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', " ", game_name)
+          safe_name = re.sub(r"\s+", " ", safe_name).strip(" .")
+          if not safe_name:
+              raise SystemExit(f"Detected game name cannot be used as a filename: {game_name!r}")
+          ipa_name = safe_name + ".ipa"
+          with output_path.open("a", encoding="utf-8") as output:
+              output.write(f"game_name={game_name}\n")
+              output.write(f"ipa_name={ipa_name}\n")
+          print(f"Detected game name from IPA metadata: {game_name}")
+          print(f"Google Drive IPA filename: {ipa_name}")
           PY
 
           if [[ "$ROMFS_MODE" == "split" ]]; then
@@ -809,12 +820,11 @@ jobs:
           fi
 
       - name: Verify Another Crab's Treasure memory profile
-        id: verify-memory
-        if: success()
+        if: success() && steps.detect-game.outputs.title_id == '0100A21017C42000'
         env:
           TITLE_ID: ${{ steps.detect-game.outputs.title_id }}
-          GAME_DIR: ${{ runner.temp }}/another-crabs-treasure/game-files
-          WORK_DIR: ${{ runner.temp }}/another-crabs-treasure/game-files/nxnative-workspace
+          GAME_DIR: ${{ runner.temp }}/nxnative-universal/game-files
+          WORK_DIR: ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace
         run: |
           set -euo pipefail
           "$RUNNER_TEMP/nx-venv/bin/python" - <<'PY'
@@ -823,8 +833,7 @@ jobs:
 
           title_id = os.environ["TITLE_ID"].strip().upper()
           if title_id != "0100A21017C42000":
-              raise SystemExit(f"Unexpected title ID during memory verification: {title_id}")
-
+              raise SystemExit("Memory verification was invoked for the wrong game.")
           roots = [
               Path(os.environ["GITHUB_WORKSPACE"]) / "nxnative/dm/games" / title_id / "game.tsv",
               Path(os.environ["WORK_DIR"]) / "profile" / title_id / "game.tsv",
@@ -832,40 +841,32 @@ jobs:
           ]
           profiles = [path for path in roots if path.is_file()]
           if not profiles:
-              raise SystemExit("No Another Crab's Treasure game.tsv profile was produced; refusing to upload an IPA without verifying its memory settings.")
-
-          expected = {
-              "mem_reserve": "0x200000000",
-              "mem_alias": "0x1d8000000",
-          }
-          for profile in profiles:
-              settings = {}
-              for line in profile.read_text(encoding="utf-8").splitlines():
+              raise SystemExit("No Another Crab's Treasure game.tsv found; refusing to upload an unverified profile.")
+          expected = {"mem_reserve": "0x200000000", "mem_alias": "0x1d8000000"}
+          for path in profiles:
+              values = {}
+              for line in path.read_text(encoding="utf-8").splitlines():
                   fields = line.split("\t")
-                  if len(fields) >= 2:
-                      key = fields[0].strip()
-                      if key in ("mem_reserve", "mem_alias", "mem_stack", "app_pool"):
-                          if key in settings:
-                              raise SystemExit(f"Duplicate {key} entries in {profile}")
-                          settings[key] = fields[1].strip()
+                  if len(fields) >= 2 and fields[0] in (*expected, "mem_stack", "app_pool"):
+                      if fields[0] in values:
+                          raise SystemExit(f"Duplicate {fields[0]} entry in {path}")
+                      values[fields[0]] = fields[1].strip().lower()
               for key, value in expected.items():
-                  if settings.get(key, "").lower() != value:
-                      raise SystemExit(f"Memory profile verification failed: {profile}: {key}={settings.get(key)!r}, expected {value}")
+                  if values.get(key) != value:
+                      raise SystemExit(f"{path}: {key}={values.get(key)!r}; expected {value}")
               for key in ("mem_stack", "app_pool"):
-                  if not settings.get(key):
-                      raise SystemExit(f"{key} is missing or empty in {profile}; the workflow will not upload an unverified profile")
-              print(f"Verified {profile}")
-              print(f"  mem_reserve = {settings['mem_reserve']}")
-              print(f"  mem_alias   = {settings['mem_alias']}")
-              print(f"  mem_stack   = {settings['mem_stack']} (left unchanged)")
-              print(f"  app_pool    = {settings['app_pool']} (left unchanged)")
+                  if not values.get(key):
+                      raise SystemExit(f"{path}: {key} is missing or empty")
+              print(f"Verified {path}")
+              for key in ("mem_reserve", "mem_alias", "mem_stack", "app_pool"):
+                  print(f"  {key} = {values[key]}")
           PY
 
       - name: Check build-cache size
         id: cache-size
         if: success()
         env:
-          WORK_DIR: ${{ runner.temp }}/another-crabs-treasure/game-files/nxnative-workspace
+          WORK_DIR: ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace
         run: |
           set -euo pipefail
           if [[ ! -d "$WORK_DIR" ]]; then
@@ -888,7 +889,7 @@ jobs:
         uses: actions/cache/save@v4
         continue-on-error: true
         with:
-          path: ${{ runner.temp }}/another-crabs-treasure/game-files/nxnative-workspace
+          path: ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace
           key: nxnative-${{ steps.detect-game.outputs.title_id }}-${{ inputs.build_type }}-${{ inputs.romfs_mode }}-${{ steps.download.outputs.inputs_hash }}-${{ steps.source.outputs.commit }}
 
       - name: Upload IPA and replace existing Drive files
@@ -899,8 +900,8 @@ jobs:
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
           OUTPUT_FOLDER_ID: ${{ steps.download.outputs.output_folder_id }}
-          IPA_NAME: ${{ env.IPA_NAME }}
-          IPA_PATH: ${{ runner.temp }}/another-crabs-treasure/ANOTHER-CRABS-TREASURE.ipa
+          IPA_NAME: ${{ steps.build-ipa.outputs.ipa_name }}
+          IPA_PATH: ${{ runner.temp }}/nxnative-universal/game-output.ipa
           ROMFS_MODE: ${{ inputs.romfs_mode }}
           ROMFS_NAME: ${{ env.ROMFS_NAME }}
           ROMFS_IMAGE: ${{ steps.build-ipa.outputs.romfs_image }}
@@ -978,18 +979,23 @@ jobs:
           def exact_files(name):
               return [item for item in list_folder() if item.get("name") == name]
 
+          def output_candidates(remote_name, title_scoped):
+              files = list_folder()
+              if not title_scoped:
+                  return [item for item in files if item.get("name") == remote_name]
+              if remote_name == os.environ["ROMFS_NAME"]:
+                  return [item for item in files if item.get("name") == remote_name]
+              return [item for item in files if item.get("name", "").lower().endswith(".ipa")]
+
           def trash_duplicates(name, keep_id, title_scoped=False):
-              for item in exact_files(name):
+              for item in output_candidates(name, title_scoped):
                   if item["id"] == keep_id:
                       continue
-                  if title_scoped:
-                      other_title = item.get("appProperties", {}).get("nxnative_title_id")
-                      if other_title not in (None, "", TITLE_ID):
-                          print(f"Leaving {name} tagged for another title untouched: {item['id']}")
-                          continue
+                  if title_scoped and item.get("appProperties", {}).get("nxnative_title_id") != TITLE_ID:
+                      continue
                   url = "https://www.googleapis.com/drive/v3/files/%s?supportsAllDrives=true" % item["id"]
                   api_json(url, method="PATCH", body={"trashed": True})
-                  print(f"Moved duplicate {name} to Drive trash: {item['id']}")
+                  print(f"Moved duplicate output for {name} to Drive trash: {item['id']}")
 
           CHUNK_SIZE = 64 * 1024 * 1024  # multiple of Google's 256 KiB resumable-upload granularity.
 
@@ -1002,39 +1008,40 @@ jobs:
                       md5.update(chunk)
               local_md5 = md5.hexdigest()
 
-              existing = exact_files(remote_name)
-              # The output folder is intended for this game. If a RomFS file is tagged
-              # for a different title, do not overwrite it.
-              title_scoped = remote_name == os.environ["ROMFS_NAME"]
+              title_scoped = remote_name == os.environ["ROMFS_NAME"] or remote_name.lower().endswith(".ipa")
+              candidates = output_candidates(remote_name, title_scoped)
+              same_name = [item for item in candidates if item.get("name") == remote_name]
               if title_scoped:
                   tagged_current = [
-                      item for item in existing
+                      item for item in candidates
                       if item.get("appProperties", {}).get("nxnative_title_id") == TITLE_ID
                   ]
-                  untagged = [
-                      item for item in existing
+                  untagged_same_name = [
+                      item for item in same_name
                       if item.get("appProperties", {}).get("nxnative_title_id") in (None, "")
                   ]
-                  tagged_other = [
-                      item for item in existing
+                  tagged_other_same_name = [
+                      item for item in same_name
                       if item.get("appProperties", {}).get("nxnative_title_id") not in (None, "", TITLE_ID)
                   ]
                   if tagged_current:
                       target = tagged_current[0]
-                  elif untagged:
+                  elif untagged_same_name:
                       raise RuntimeError(
-                          "The output folder contains an untagged RomFS.img whose game cannot be verified; "
-                          "refusing to overwrite it. Use a clean, game-specific output folder."
+                          f"The output folder contains an untagged {remote_name}; its game cannot be verified, "
+                          "so the workflow will not overwrite it."
                       )
-                  elif tagged_other:
-                      raise RuntimeError("The output folder's RomFS.img is tagged for a different game; refusing to replace it.")
+                  elif tagged_other_same_name:
+                      raise RuntimeError(
+                          f"The output folder contains {remote_name} tagged for another game; refusing to overwrite it."
+                      )
                   else:
                       target = None
               else:
-                  target = existing[0] if existing else None  # Drive list is ordered by newest modifiedTime first.
+                  target = same_name[0] if same_name else None
               if target and target.get("md5Checksum", "").lower() == local_md5.lower():
                   url = "https://www.googleapis.com/drive/v3/files/%s?supportsAllDrives=true" % target["id"]
-                  api_json(url, method="PATCH", body={"appProperties": app_properties})
+                  api_json(url, method="PATCH", body={"name": remote_name, "appProperties": app_properties})
                   print(f"Unchanged {remote_name}: keeping the existing Drive file (MD5 matches).")
                   trash_duplicates(remote_name, target["id"], title_scoped=title_scoped)
                   return target["id"]
@@ -1147,7 +1154,7 @@ jobs:
           upload_replace(os.environ["IPA_PATH"], os.environ["IPA_NAME"], ipa_props)
           PY
 
-      - name: Report game profile memory settings
+      - name: Report detected game profile memory settings
         if: always()
         env:
           TITLE_ID: ${{ steps.detect-game.outputs.title_id }}
@@ -1155,20 +1162,23 @@ jobs:
           set -euo pipefail
           PROFILE="nxnative/dm/games/${TITLE_ID:-unknown}/game.tsv"
           if [[ -f "$PROFILE" ]]; then
-            echo "Another Crab's Treasure requested profile memory settings:"
+            echo "NXNative profile memory settings:"
             awk -F '\t' '$1 == "mem_reserve" || $1 == "mem_alias" || $1 == "mem_stack" || $1 == "app_pool" { print $1 " = " $2 }' "$PROFILE"
           else
-            PROFILE="$RUNNER_TEMP/another-crabs-treasure/game-files/nxnative-workspace/profile/${TITLE_ID:-unknown}/game.tsv"
+            PROFILE="$RUNNER_TEMP/nxnative-universal/game-files/nxnative-workspace/profile/${TITLE_ID:-unknown}/game.tsv"
             if [[ -f "$PROFILE" ]]; then
-              echo "Another Crab's Treasure generated profile memory settings:"
+              echo "NXNative generated profile memory settings:"
               awk -F '\t' '$1 == "mem_reserve" || $1 == "mem_alias" || $1 == "mem_stack" || $1 == "app_pool" { print $1 " = " $2 }' "$PROFILE"
             else
               echo "No committed or workspace-generated game.tsv profile was found for ${TITLE_ID:-unknown}."
             fi
           fi
+          if [[ "$TITLE_ID" == "0100A21017C42000" ]]; then
+            echo "Another Crab's Treasure-only profile override: mem_reserve=0x200000000; mem_alias=0x1d8000000."
+          else
+            echo "No workflow memory override applied; NXNative's game profile/defaults are retained."
+          fi
           echo "SDK-wide address-region patches: disabled by this workflow."
-          echo "Requested profile override: mem_reserve=0x200000000; mem_alias=0x1d8000000."
-          echo "mem_stack and app_pool are not modified by the workflow."
           echo "Increased Memory Limit entitlement: NXNative default behavior retained."
 
       - name: Create build report
@@ -1185,15 +1195,16 @@ jobs:
           ROMFS_METADATA_MATCH: ${{ steps.drive-outputs.outputs.romfs_metadata_match }}
           EXISTING_IPA_DETECTED: ${{ steps.drive-outputs.outputs.existing_ipa_detected }}
           INPUTS_HASH: ${{ steps.download.outputs.inputs_hash }}
-          IPA_PATH: ${{ runner.temp }}/another-crabs-treasure/ANOTHER-CRABS-TREASURE.ipa
+          IPA_PATH: ${{ runner.temp }}/nxnative-universal/game-output.ipa
           ROMFS_IMAGE: ${{ steps.build-ipa.outputs.romfs_image }}
           TARGET_TITLE_ID: ${{ steps.detect-game.outputs.title_id }}
+          GAME_NAME: ${{ steps.build-ipa.outputs.game_name }}
         run: |
           set -euo pipefail
-          REPORT="$RUNNER_TEMP/another-crabs-treasure/build-report.txt"
+          REPORT="$RUNNER_TEMP/nxnative-universal/build-report.txt"
           mkdir -p "$(dirname "$REPORT")"
           START=0
-          [[ -f "$RUNNER_TEMP/another-crabs-treasure/start-time.txt" ]] && START="$(cat "$RUNNER_TEMP/another-crabs-treasure/start-time.txt")"
+          [[ -f "$RUNNER_TEMP/nxnative-universal/start-time.txt" ]] && START="$(cat "$RUNNER_TEMP/nxnative-universal/start-time.txt")"
           NOW="$(date +%s)"
           DURATION=unknown
           if [[ "$START" =~ ^[0-9]+$ ]]; then DURATION="$((NOW - START)) seconds"; fi
@@ -1210,10 +1221,10 @@ jobs:
             echo "NXNative build report"
             echo "====================="
             echo "Result: ${BUILD_RESULT:-unknown}"
-            echo "Requested game: Another Crab's Treasure"
-            echo "NXNative target application: Another Crab's Treasure"
+            echo "Requested game: automatically detected from package metadata"
+            echo "Detected game name: ${GAME_NAME:-not-detected}"
             echo "Detected target title ID: ${TARGET_TITLE_ID:-not-detected}"
-            echo "App label: Another Crab's Treasure"
+            echo "App label: ${GAME_NAME:-not-detected}"
             echo "Texture path: ${BUILD_TYPE:-unknown}"
             echo "RomFS output mode: ${ROMFS_MODE:-unknown}"
             echo "Detected game package files: ${PACKAGE_COUNT:-not-determined}"
@@ -1227,15 +1238,17 @@ jobs:
             echo "Elapsed workflow time: $DURATION"
             echo "SDK-wide address-region patches: disabled"
             echo "Increased Memory Limit entitlement: NXNative default behavior retained"
-            echo "Requested game.tsv override: mem_reserve=0x200000000; mem_alias=0x1d8000000"
-            echo "mem_stack and app_pool: unchanged"
+            echo "Memory profile selection: automatic; only known game-specific overrides are applied"
+            if [[ "${TARGET_TITLE_ID:-}" == "0100A21017C42000" ]]; then
+              echo "Another Crab's Treasure override: mem_reserve=0x200000000; mem_alias=0x1d8000000"
+            fi
             echo "RomFS reuse note: the matching NXNative build workspace is restored from GitHub Actions cache so NXNative can reuse its extracted files, RomFS, and reusable build outputs. The Drive RomFS.img is the separate install image. If the workspace cache is unavailable or the inputs changed, NXNative reruns the stages required by its own fingerprints."
             echo
-            echo "Important compatibility note: mem_reserve=0x200000000 and mem_alias=0x1d8000000 are the requested, untested profile values. The workflow verifies that these values reach game.tsv, but that does not prove the reported crash is fixed or that the game is fully playable."
-            if [[ "${BUILD_RESULT:-}" != "success" && -f "$RUNNER_TEMP/another-crabs-treasure/build.log" ]]; then
+            echo "Compatibility note: a successful IPA build does not guarantee that the detected game will boot or run correctly. NXNative may survey the package and use a provisional profile if no game profile is available."
+            if [[ "${BUILD_RESULT:-}" != "success" && -f "$RUNNER_TEMP/nxnative-universal/build.log" ]]; then
               echo
               echo "Last build-log lines:"
-              tail -n 100 "$RUNNER_TEMP/another-crabs-treasure/build.log"
+              tail -n 100 "$RUNNER_TEMP/nxnative-universal/build.log"
             fi
           } > "$REPORT"
 
@@ -1246,12 +1259,12 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: another-crabs-treasure-build-report-and-logs
+          name: nxnative-universal-build-report-and-logs
           path: |
-            ${{ runner.temp }}/another-crabs-treasure/build-report.txt
-            ${{ runner.temp }}/another-crabs-treasure/build.log
-            ${{ runner.temp }}/another-crabs-treasure/game-files/nxnative-workspace/logs/**
-            ${{ runner.temp }}/another-crabs-treasure/game-files/nxnative-workspace/profile/**
+            ${{ runner.temp }}/nxnative-universal/build-report.txt
+            ${{ runner.temp }}/nxnative-universal/build.log
+            ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace/logs/**
+            ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace/profile/**
           if-no-files-found: warn
           retention-days: 7
 
