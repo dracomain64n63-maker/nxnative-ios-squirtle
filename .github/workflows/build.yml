@@ -38,6 +38,7 @@ jobs:
     timeout-minutes: 360
     env:
       ROMFS_NAME: "RomFS.img"
+      HOMEBREW_CACHE: ${{ runner.temp }}/nxnative-homebrew-cache
 
     steps:
       - name: Check out NXNative BC
@@ -100,6 +101,14 @@ jobs:
           python3 --version
           df -h "$RUNNER_TEMP"
 
+      - name: Restore Homebrew download cache
+        id: homebrew-cache
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/nxnative-homebrew-cache
+          key: nxnative-homebrew-${{ runner.os }}-${{ runner.arch }}-python312-xcodegen-zstd-glslang-v1
+
       - name: Install build dependencies
         run: |
           set -euo pipefail
@@ -108,12 +117,67 @@ jobs:
           brew install python@3.12 xcodegen zstd glslang
           echo "$(brew --prefix python@3.12)/bin" >> "$GITHUB_PATH"
 
-      - name: Install Python dependencies
+      - name: Save Homebrew download cache
+        if: success() && steps.homebrew-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/nxnative-homebrew-cache
+          key: nxnative-homebrew-${{ runner.os }}-${{ runner.arch }}-python312-xcodegen-zstd-glslang-v1
+
+      - name: Record Python runtime version
+        id: python-runtime
         run: |
           set -euo pipefail
+          version="$(python3.12 -c 'import platform; print(platform.python_version())')"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Python runtime version for dependency cache: $version"
+
+      - name: Restore Python dependency environment
+        id: python-deps-cache
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/nx-venv
+          key: nxnative-python-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.python-runtime.outputs.version }}-v1-lz4-capstone5-fonttools-nsz-zbic-backports-zstd
+
+      - name: Validate restored Python dependency environment
+        id: python-deps-check
+        if: steps.python-deps-cache.outputs.cache-hit == 'true'
+        run: |
+          set -euo pipefail
+          expected_version="${{ steps.python-runtime.outputs.version }}"
+          actual_version=""
+          if [[ -x "$RUNNER_TEMP/nx-venv/bin/python" ]]; then
+            actual_version="$("$RUNNER_TEMP/nx-venv/bin/python" -c 'import platform; print(platform.python_version())' 2>/dev/null || true)"
+          fi
+          if [[ -n "$expected_version" && "$actual_version" == "$expected_version" ]] && \
+             "$RUNNER_TEMP/nx-venv/bin/python" -m pip check >/dev/null 2>&1 && \
+             "$RUNNER_TEMP/nx-venv/bin/python" -m pip show lz4 capstone fonttools nsz zbic backports.zstd >/dev/null 2>&1; then
+            echo "valid=true" >> "$GITHUB_OUTPUT"
+            echo "Restored Python dependency environment is valid."
+          else
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+            echo "Restored Python dependency environment is missing or invalid; it will be rebuilt."
+          fi
+
+      - name: Install Python dependencies
+        if: steps.python-deps-cache.outputs.cache-hit != 'true' || steps.python-deps-check.outputs.valid != 'true'
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/nx-venv"
           python3.12 -m venv "$RUNNER_TEMP/nx-venv"
           "$RUNNER_TEMP/nx-venv/bin/python" -m pip install --upgrade pip
           "$RUNNER_TEMP/nx-venv/bin/python" -m pip install lz4 "capstone>=5,<6" fonttools nsz zbic backports.zstd
+          "$RUNNER_TEMP/nx-venv/bin/python" -m pip check
+
+      - name: Save Python dependency environment
+        if: success() && steps.python-deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/nx-venv
+          key: nxnative-python-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.python-runtime.outputs.version }}-v1-lz4-capstone5-fonttools-nsz-zbic-backports-zstd
 
       - name: Free unused build caches
         run: |
@@ -1190,6 +1254,9 @@ jobs:
           CACHE_HIT: ${{ steps.build-cache.outputs.cache-hit }}
           CACHE_MATCHED_KEY: ${{ steps.build-cache.outputs.cache-matched-key }}
           CACHE_ELIGIBLE: ${{ steps.cache-size.outputs.eligible }}
+          PYTHON_DEPS_CACHE_HIT: ${{ steps.python-deps-cache.outputs.cache-hit }}
+          PYTHON_DEPS_CACHE_VALID: ${{ steps.python-deps-check.outputs.valid }}
+          HOMEBREW_CACHE_HIT: ${{ steps.homebrew-cache.outputs.cache-hit }}
           PACKAGE_COUNT: ${{ steps.download.outputs.package_count }}
           ROMFS_DETECTED: ${{ steps.drive-outputs.outputs.romfs_detected }}
           ROMFS_METADATA_MATCH: ${{ steps.drive-outputs.outputs.romfs_metadata_match }}
@@ -1232,6 +1299,9 @@ jobs:
             echo "Existing RomFS metadata exactly matches the detected title/input set: ${ROMFS_METADATA_MATCH:-not-determined}"
             echo "Existing IPA found for replacement: ${EXISTING_IPA_DETECTED:-not-determined}"
             echo "GitHub build-workspace cache: $CACHE_STATUS"
+            echo "Python dependency environment cache hit: ${PYTHON_DEPS_CACHE_HIT:-false}"
+            echo "Python dependency environment valid after restore: ${PYTHON_DEPS_CACHE_VALID:-not-checked}"
+            echo "Homebrew download cache hit: ${HOMEBREW_CACHE_HIT:-false}"
             echo "Input fingerprint: ${INPUTS_HASH:-not-determined}"
             echo "IPA size: $IPA_SIZE"
             echo "Separate RomFS size: $ROMFS_SIZE"
