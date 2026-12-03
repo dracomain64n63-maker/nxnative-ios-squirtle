@@ -1,4 +1,4 @@
-name: "Port Builder"
+name: "Squirtle Build"
 
 "on":
   workflow_dispatch:
