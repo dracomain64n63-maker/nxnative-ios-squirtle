@@ -64,6 +64,285 @@ jobs:
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "Using NXNative revision: $commit"
 
+      - name: Fix Unreal pak entry-encryption handling
+        working-directory: nxnative
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import textwrap
+
+          uepak_path = Path("dm/gfx/tools/uepak.py")
+          shader_path = Path("dm/gfx/tools/shader_split.py")
+          for source_path in (uepak_path, shader_path):
+              if not source_path.is_file():
+                  raise SystemExit(f"Required NXNative Unreal shader source is missing: {source_path}")
+
+          uepak = uepak_path.read_text(encoding="utf-8")
+          old_read_at = (
+              "    def read_at(self, off, n, enc):\n"
+              "        if enc and not self.key: raise ValueError(f'{self.path}: {n:#x} encrypted bytes at {off:#x} and no key was given')\n"
+          )
+          new_read_at = (
+              "    def read_at(self, off, n, enc):\n"
+              "        # Empty encrypted entries have no payload and require no AES key.\n"
+              "        if n == 0: return b''\n"
+              "        # UNIVERSAL_BUILD_EMPTY_ENCRYPTED_ENTRY_FIX\n"
+              "        if enc and not self.key: raise ValueError(f'{self.path}: {n:#x} encrypted bytes at {off:#x} and no key was given')\n"
+          )
+          if "UNIVERSAL_BUILD_EMPTY_ENCRYPTED_ENTRY_FIX" not in uepak:
+              if uepak.count(old_read_at) != 1:
+                  raise SystemExit("Unexpected uepak.py read_at layout; refusing to patch an unverified source revision")
+              uepak = uepak.replace(old_read_at, new_read_at, 1)
+          compile(uepak, str(uepak_path), "exec")
+          uepak_path.write_text(uepak, encoding="utf-8")
+
+          shader = shader_path.read_text(encoding="utf-8")
+          old_key_block = (
+              "    key_of = uepak.Keys(mains)\n"
+              "    def key(p):\n"
+              "        try: return key_of(p)\n"
+              "        except (OSError, ValueError, struct.error): return None\n"
+              "    paks = []\n"
+          )
+          new_key_block = textwrap.indent(textwrap.dedent("""\
+          key_of = uepak.Keys(mains)  # UNIVERSAL_BUILD_CLEAR_INDEX_ENTRY_KEY_FIX
+          key_cache = {}
+          _UE_PACKAGE_TAG = bytes.fromhex('c1832a9e')
+
+          def _looks_like_text(data):
+              sample = data[:128]
+              if len(sample) < 8: return False
+              printable = sum(c in (9, 10, 13) or 32 <= c <= 126 for c in sample)
+              letters = sum(65 <= c <= 90 or 97 <= c <= 122 for c in sample)
+              return printable * 10 >= len(sample) * 9 and letters >= 3
+
+          def _looks_like_oodle(data):
+              return len(data) >= 2 and (data[0] & 0x0f) == 0x0c and (data[1] & 0x7f) in (6, 10, 12)
+
+          def _looks_like_zlib(data):
+              if len(data) < 2: return False
+              cmf, flg = data[0], data[1]
+              return (cmf & 0x0f) == 8 and (cmf >> 4) <= 7 and ((cmf << 8) | flg) % 31 == 0
+
+          def _is_package(name):
+              return name.lower().endswith(('.uasset', '.umap'))
+
+          def _is_text(name):
+              return name.lower().endswith(('.ini', '.cfg', '.txt', '.json', '.xml'))
+
+          def key(p):
+              if p in key_cache: return key_cache[p]
+              try:
+                  found = key_of(p)
+              except (OSError, ValueError, struct.error):
+                  found = None
+              if found is not None:
+                  key_cache[p] = found
+                  return found
+              try:
+                  with open(p, 'rb') as f: index_encrypted = uepak.footer(f)[0]
+              except (OSError, ValueError, struct.error):
+                  key_cache[p] = None
+                  return None
+              # The index-encrypted flag does not describe per-file encryption. UE paks may
+              # have a readable index while their individual FPakEntry payloads are encrypted.
+              if index_encrypted:
+                  key_cache[p] = None
+                  return None
+
+              probe = None
+              try:
+                  probe = uepak.Pak(p)
+                  package_samples, text_samples, encrypted_heads = [], [], []
+                  for name in sorted(probe.files):
+                      if not (_is_package(name) or _is_text(name)):
+                          continue
+                      try: entry = probe.entry(name)
+                      except (OSError, ValueError, struct.error): continue
+                      raw_size = entry.get('raw', 0)
+                      if not entry.get('encrypted') or not 8 <= raw_size <= (32 << 20):
+                          continue
+                      if _is_package(name):
+                          package_samples.append((name, entry))
+                      else:
+                          text_samples.append((name, entry))
+
+                  package_samples = package_samples[:8]
+                  text_samples = text_samples[:4]
+                  sample_entries = package_samples + text_samples
+                  for name, entry in sample_entries:
+                      blocks = entry.get('blocks') or []
+                      if entry.get('method'):
+                          if not blocks: continue
+                          relative_off, stored_size = blocks[0]
+                      else:
+                          relative_off, stored_size = probe.stored_header, entry.get('size', raw_size)
+                      if stored_size < 16: continue
+                      probe.f.seek(entry['off'] + relative_off)
+                      encrypted_head = probe.f.read(16)
+                      if len(encrypted_head) == 16:
+                          encrypted_heads.append((name, entry, encrypted_head))
+
+                  if not sample_entries:
+                      key_cache[p] = None
+                      return None
+
+                  print(
+                      f"[UE pak key] {p}: clear index, encrypted entries; testing "
+                      f"{len(package_samples)} package(s), {len(text_samples)} text file(s) "
+                      f"against {len(mains)} base/update main module(s).",
+                      flush=True,
+                  )
+
+                  def _valid(candidate, selected=None):
+                      probe.key = candidate
+                      samples = [selected] if selected else sample_entries
+                      for name, entry in samples:
+                          try:
+                              decoded = probe.read(name, decode=oodle)
+                          except (Exception, SystemExit):
+                              continue
+                          if _is_package(name):
+                              if decoded.startswith(_UE_PACKAGE_TAG) and len(decoded) == entry.get('raw'):
+                                  return True
+                          elif _looks_like_text(decoded):
+                              return True
+                      return False
+
+                  candidates, seen = [], set()
+
+                  def add_candidate(candidate):
+                      if isinstance(candidate, (bytes, bytearray)) and len(candidate) == 32:
+                          value = bytes(candidate)
+                          if value not in seen:
+                              seen.add(value)
+                              candidates.append(value)
+
+                  # Reuse previously validated keys and check key literals reconstructed from main code first.
+                  for candidate in key_of.found:
+                      add_candidate(candidate)
+                  for main in mains:
+                      if main not in key_of.imgs:
+                          key_of.imgs[main] = uepak.nso_image(main)
+                      img, lo, hi = key_of.imgs[main]
+                      for candidate in uepak.code_keys(img, lo):
+                          add_candidate(candidate)
+
+                  for candidate in candidates:
+                      if _valid(candidate):
+                          if candidate not in key_of.found:
+                              key_of.found.append(candidate)
+                          print(f"[UE pak key] Validated an AES key against decoded Unreal package data for {p}.", flush=True)
+                          key_cache[p] = candidate
+                          return candidate
+
+                  # Contiguous keys can also be embedded in main's read-only/data segments.
+                  # Test only windows whose decrypted first block matches a format-specific header,
+                  # then fully decode the candidate file and require the Unreal package tag.
+                  seen_head_kinds = set()
+                  scan_heads = []
+                  for name, entry, encrypted_head in encrypted_heads:
+                      kind = (entry.get('method', ''), _is_package(name), _is_text(name))
+                      if kind not in seen_head_kinds:
+                          seen_head_kinds.add(kind)
+                          scan_heads.append((name, entry, encrypted_head))
+                      if len(scan_heads) >= 8:
+                          break
+
+                  for main in mains:
+                      img, lo, hi = key_of.imgs[main]
+                      for offset in range(lo, hi - 32, 4):
+                          candidate = img[offset:offset + 32]
+                          if len(set(candidate)) < 20 or candidate in seen:
+                              continue
+                          seen.add(candidate)
+                          for name, entry, encrypted_head in scan_heads:
+                              plain_head = uepak.aes_decrypt(candidate, encrypted_head)
+                              method = str(entry.get('method', '')).lower()
+                              plausible = False
+                              if not method and _is_package(name):
+                                  plausible = plain_head.startswith(_UE_PACKAGE_TAG)
+                              elif not method and _is_text(name):
+                                  plausible = _looks_like_text(plain_head)
+                              # Pak.read uses the game's Oodle decoder for every method it does not
+                              # decode natively (stored, Zlib, Zstd, and LZ4 are handled separately).
+                              elif method not in ('', 'zlib', 'zstd', 'zstandard', 'lz4'):
+                                  plausible = _looks_like_oodle(plain_head)
+                              elif method == 'zlib':
+                                  plausible = _looks_like_zlib(plain_head)
+                              elif method in ('zstd', 'zstandard'):
+                                  plausible = plain_head.startswith(bytes.fromhex('28b52ffd'))
+                              if plausible and _valid(candidate, (name, entry)):
+                                  if candidate not in key_of.found:
+                                      key_of.found.append(candidate)
+                                  print(f"[UE pak key] Validated an AES key against decoded Unreal package data for {p}.", flush=True)
+                                  key_cache[p] = candidate
+                                  return candidate
+
+                  key_cache[p] = None
+                  print(
+                      f"[RED] {p}: the index is clear but individual pak entries are encrypted; "
+                      "no candidate recovered from the base/update main decoded a valid Unreal package. "
+                      "Stopping this pak here instead of emitting thousands of unreadable-file errors.",
+                      flush=True,
+                  )
+                  return None
+              except (OSError, ValueError, struct.error) as error:
+                  key_cache[p] = None
+                  print(f"[RED] {p}: entry-encryption key recovery failed: {error}", flush=True)
+                  return None
+              finally:
+                  if probe is not None:
+                      try: probe.f.close()
+                      except Exception: pass
+
+          paks = []
+          """), "    ")
+          if "UNIVERSAL_BUILD_CLEAR_INDEX_ENTRY_KEY_FIX" not in shader:
+              if shader.count(old_key_block) != 1:
+                  raise SystemExit("Unexpected shader_split.py UE legacy key block; refusing to patch an unverified source revision")
+              shader = shader.replace(old_key_block, new_key_block, 1)
+
+          old_use = "keys[p] = key_of(p); pk = uepak.Pak(p, keys[p])"
+          new_use = (
+              "keys[p] = key(p); pk = uepak.Pak(p, keys[p])\n"
+              "            if keys[p] is None:\n"
+              "                encrypted_count = 0\n"
+              "                for name in pk.files:\n"
+              "                    entry = pk.entry(name)\n"
+              "                    if entry.get('encrypted') and entry.get('raw', 0) > 0:\n"
+              "                        encrypted_count += 1\n"
+              "                if encrypted_count:\n"
+              "                    pk.f.close()\n"
+              "                    raise ValueError(\n"
+              "                        f'{p}: {encrypted_count} non-empty pak entries are encrypted, but no AES key was validated from the base/update main'\n"
+              "                    )"
+          )
+          if "keys[p] = key(p); pk = uepak.Pak(p, keys[p])" not in shader:
+              if shader.count(old_use) != 1:
+                  raise SystemExit("Unexpected shader_split.py UE legacy pak-open statement; refusing to patch an unverified source revision")
+              shader = shader.replace(old_use, new_use, 1)
+
+          compile(shader, str(shader_path), "exec")
+          shader_path.write_text(shader, encoding="utf-8")
+
+          # Re-read and compile both patched modules, and verify the exact guardrails.
+          patched_uepak = uepak_path.read_text(encoding="utf-8")
+          patched_shader = shader_path.read_text(encoding="utf-8")
+          compile(patched_uepak, str(uepak_path), "exec")
+          compile(patched_shader, str(shader_path), "exec")
+          for marker, source in (
+              ("UNIVERSAL_BUILD_EMPTY_ENCRYPTED_ENTRY_FIX", patched_uepak),
+              ("UNIVERSAL_BUILD_CLEAR_INDEX_ENTRY_KEY_FIX", patched_shader),
+              ("keys[p] = key(p); pk = uepak.Pak(p, keys[p])", patched_shader),
+          ):
+              if marker not in source:
+                  raise SystemExit(f"Entry-encryption key recovery patch is incomplete: {marker}")
+          print("Patched Unreal pak handling: zero-length encrypted entries are safe; clear-index paks with encrypted entries attempt validated AES-key recovery from base/update main modules.")
+          print("Candidate keys are kept in memory only and are never printed, stored in workflow outputs, or written to artifacts.")
+          PY
+
       - name: Disable increased address-space patch rules
         working-directory: nxnative
         run: |
