@@ -45,7 +45,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: seedds/nxnative
-          ref: e693bb8993ba4ee081d662b720227b12587cfbf0
+          ref: f58dee3aa600429641ccf95e8a58f56dec730e0d
           path: nxnative
 
       - name: Check out NXNative No-BC
@@ -53,7 +53,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: mianmuhammadse/nxnative-nobc
-          ref: 028643e7ca84a5b67d69db01db647728c4dd0096
+          ref: b3635bb2a6ea7ff69ce4fa316621a8a97813fca0
           path: nxnative
 
       - name: Record NXNative revision
