@@ -28,6 +28,14 @@ name: "Universal Build"
         options:
           - single
           - split
+      workspace_cache_recovery:
+        description: "Choose rebuild-and-save only once if no cache exists; it may take hours"
+        type: choice
+        required: true
+        default: stop
+        options:
+          - stop
+          - rebuild-and-save
 
 permissions:
   contents: read
@@ -992,26 +1000,38 @@ jobs:
                   if not next_token:
                       break
                   params["pageToken"] = next_token
-          # Also query Drive's appProperties index globally. This catches a cache
-          # saved in a different folder by an earlier workflow configuration.
-          global_params = {
-              "q": "appProperties has { key='nxnative_title_id' and value='%s' } and trashed=false" % title,
-              "fields": "nextPageToken,files(id,name,size,md5Checksum,mimeType,appProperties)",
-              "pageSize": 1000,
-              "supportsAllDrives": "true",
-              "includeItemsFromAllDrives": "true",
-          }
-          while True:
-              url = "https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(global_params)
-              request = urllib.request.Request(url, headers={"Authorization": "Bearer " + access_token()})
-              with urllib.request.urlopen(request, timeout=120) as response:
-                  page = json.load(response)
-              known = {item.get("id") for item in found}
-              found.extend(item for item in page.get("files", []) if item.get("id") not in known)
-              next_token = page.get("nextPageToken")
-              if not next_token:
-                  break
-              global_params["pageToken"] = next_token
+          # Search the user's Drive corpus (including accessible shared-drive files)
+          # twice: by private metadata and by the exact deterministic archive name.
+          # The name search also finds older archives
+          # whose appProperties were not written by an earlier workflow version.
+          # The archive manifest is still checked after download, so name matching
+          # alone never authorizes extraction.
+          escaped_name = name.replace("\\", "\\\\").replace("'", "\\'")
+          global_queries = (
+              "appProperties has { key='nxnative_title_id' and value='%s' } and trashed=false" % title,
+              "name='%s' and trashed=false" % escaped_name,
+          )
+          for query in global_queries:
+              global_params = {
+                  "q": query,
+                  "corpora": "user",
+                  "spaces": "drive",
+                  "fields": "nextPageToken,files(id,name,size,md5Checksum,mimeType,appProperties)",
+                  "pageSize": 1000,
+                  "supportsAllDrives": "true",
+                  "includeItemsFromAllDrives": "true",
+              }
+              while True:
+                  url = "https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(global_params)
+                  request = urllib.request.Request(url, headers={"Authorization": "Bearer " + access_token()})
+                  with urllib.request.urlopen(request, timeout=120) as response:
+                      page = json.load(response)
+                  known = {item.get("id") for item in found}
+                  found.extend(item for item in page.get("files", []) if item.get("id") not in known)
+                  next_token = page.get("nextPageToken")
+                  if not next_token:
+                      break
+                  global_params["pageToken"] = next_token
 
           expected = {
               "nxnative_title_id": title,
@@ -1021,7 +1041,15 @@ jobs:
               "nxnative_source_commit": source_commit,
               "nxnative_workspace_cache_version": "1",
           }
-          matches = [f for f in found if f.get("name") == name and all(f.get("appProperties", {}).get(k) == v for k, v in expected.items())]
+          named_candidates = [f for f in found if f.get("name") == name]
+          tagged_matches = [
+              f for f in named_candidates
+              if all(f.get("appProperties", {}).get(k) == v for k, v in expected.items())
+          ]
+          # The deterministic name carries title, build type, package hash and
+          # source commit. Accept an exact-name candidate even when old appProperties
+          # are absent; the downloaded archive manifest below remains authoritative.
+          matches = tagged_matches or named_candidates
           chosen = matches[0] if matches else None
           with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as out:
               out.write(f"found={'true' if chosen else 'false'}\n")
@@ -1029,9 +1057,11 @@ jobs:
               out.write(f"file_name={name if chosen else ''}\n")
               out.write(f"md5={chosen.get('md5Checksum', '') if chosen else ''}\n")
               out.write(f"size={chosen.get('size', '') if chosen else ''}\n")
-          print(f"Searched {len(visited)} Drive folder(s) plus Drive's title-ID appProperties index.")
+          print(f"Searched {len(visited)} Drive folder(s), the user's Drive corpus (including accessible shared drives), the title-ID appProperties index, and the exact archive name.")
           print(f"Matching workspace archive found: {bool(chosen)}")
           if chosen:
+              tagged = all(chosen.get("appProperties", {}).get(k) == v for k, v in expected.items())
+              print(f"Archive appProperties fully match: {tagged}; the embedded manifest will be verified before restore.")
               print(f"Archive size: {int(chosen.get('size', 0)):,} bytes; Drive file ID: {chosen['id']}")
           else:
               candidates = [f for f in found if f.get("name", "").startswith(f"nxnative-workspace-{title}-")]
@@ -1051,9 +1081,36 @@ jobs:
           restore-keys: |
             nxnative-${{ steps.detect-game.outputs.title_id }}-${{ inputs.build_type }}-${{ inputs.romfs_mode }}-
 
+      - name: Verify restored GitHub NXNative workspace cache
+        id: github-workspace-cache-check
+        if: steps.build-cache.outputs.cache-matched-key != ''
+        continue-on-error: true
+        env:
+          WORK_DIR: ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace
+          MATCHED_CACHE_KEY: ${{ steps.build-cache.outputs.cache-matched-key }}
+        run: |
+          set -euo pipefail
+          test -d "$WORK_DIR" || { echo "::error::GitHub cache key matched but the workspace directory is missing"; exit 1; }
+          "$RUNNER_TEMP/nx-venv/bin/python" - <<'PY'
+          import os
+          from pathlib import Path
+          work = Path(os.environ["WORK_DIR"])
+          extract = work / "extract"
+          versions = [
+              p for p in extract.glob("*")
+              if p.is_dir() and (p / "ExeFS").is_dir()
+              and (p / "RomFS.img").is_file() and (p / "RomFS.img").stat().st_size > 0
+          ] if extract.is_dir() else []
+          if not versions:
+              raise SystemExit("Restored GitHub cache does not contain a complete extract/<version>/ExeFS and RomFS.img pair")
+          print(f"Validated GitHub workspace restore key: {os.environ['MATCHED_CACHE_KEY']}")
+          print(f"Found {len(versions)} complete extracted game version(s).")
+          PY
+          echo "valid=true" >> "$GITHUB_OUTPUT"
+
       - name: Restore reusable NXNative workspace from Google Drive
         id: drive-workspace-restore
-        if: steps.drive-workspace-cache.outputs.found == 'true' && steps.build-cache.outputs.cache-hit != 'true'
+        if: steps.drive-workspace-cache.outputs.found == 'true' && steps.github-workspace-cache-check.outputs.valid != 'true'
         continue-on-error: true
         env:
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
@@ -1165,16 +1222,27 @@ jobs:
           rm -rf "$BACKUP_WORK_DIR" || true
           trap - EXIT
           echo "restored=true" >> "$GITHUB_OUTPUT"
-          echo "Restored matching oversized-game workspace. NXNative will validate its own stage fingerprints and should only run stages that are actually stale."
+          echo "Restored matching split-mode workspace. NXNative will validate its own stage fingerprints and should only run stages that are actually stale."
 
-      - name: Prevent an unnecessary full rebuild when an existing RomFS is reusable
-        if: inputs.romfs_mode == 'split' && steps.drive-outputs.outputs.romfs_metadata_match == 'true' && steps.build-cache.outputs.cache-hit != 'true' && steps.drive-workspace-restore.outputs.restored != 'true'
+      - name: Prevent an unexpected full rebuild when a matching RomFS exists
+        if: inputs.romfs_mode == 'split' && steps.drive-outputs.outputs.romfs_metadata_match == 'true' && steps.github-workspace-cache-check.outputs.valid != 'true' && steps.drive-workspace-restore.outputs.restored != 'true' && inputs.workspace_cache_recovery != 'rebuild-and-save'
         run: |
           set -euo pipefail
           echo "::error::A matching RomFS.img exists, but no complete NXNative workspace cache was restored."
           echo "The standalone RomFS.img does not contain the ExeFS, shader split outputs, compiled Metal libraries, or stage fingerprints needed to skip the long build stages."
-          echo "Stopping now instead of silently starting another multi-hour shader build. Keep the old RomFS.img; restore the matching NXNative workspace archive/cache before retrying."
+          echo "No build was started. Keep the old RomFS.img. To create the missing workspace cache once, rerun this workflow with workspace_cache_recovery set to rebuild-and-save; that recovery can require a full multi-hour build."
           exit 1
+
+      - name: Clear incomplete workspace before an authorized recovery rebuild
+        if: inputs.romfs_mode == 'split' && inputs.workspace_cache_recovery == 'rebuild-and-save' && steps.github-workspace-cache-check.outputs.valid != 'true' && steps.drive-workspace-restore.outputs.restored != 'true'
+        env:
+          WORK_DIR: ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace
+        run: |
+          set -euo pipefail
+          rm -rf "$WORK_DIR"
+          mkdir -p "$WORK_DIR"
+          echo "::warning::No complete workspace cache was restored. The authorized recovery may repeat extraction and shader compilation and can take hours."
+          echo "The previous Drive RomFS.img is left in place until the build produces a verified replacement; a complete workspace archive will be uploaded after success."
 
       - name: Apply Another Crab's Treasure memory profile (only for its Title ID)
         if: steps.detect-game.outputs.title_id == '0100A21017C42000'
@@ -1476,7 +1544,7 @@ jobs:
 
       - name: Create reusable split-mode workspace cache archive
         id: workspace-archive
-        if: success() && inputs.romfs_mode == 'split' && steps.drive-workspace-restore.outputs.restored != 'true' && steps.build-cache.outputs.cache-hit != 'true'
+        if: success() && inputs.romfs_mode == 'split' && steps.drive-workspace-restore.outputs.restored != 'true' && (steps.build-cache.outputs.cache-hit != 'true' || steps.github-workspace-cache-check.outputs.valid != 'true')
         continue-on-error: true
         env:
           WORK_DIR: ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace
@@ -1488,7 +1556,7 @@ jobs:
         run: |
           set -euo pipefail
           trap 'rm -f "$WORK_DIR/workspace-cache-manifest.json" "$ARCHIVE_PATH"; exit 1' ERR
-          test -d "$WORK_DIR" || { echo "::error::Oversized workspace is missing"; exit 1; }
+          test -d "$WORK_DIR" || { echo "::error::NXNative workspace is missing; cannot create a reusable cache archive"; exit 1; }
           "$RUNNER_TEMP/nx-venv/bin/python" - <<'PY'
           import json, os
           from pathlib import Path
@@ -1792,7 +1860,7 @@ jobs:
                   upload_replace(archive_path, archive_name, archive_props)
                   with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
                       output.write("workspace_cache_uploaded=true\n")
-                  print(f"Saved oversized-game workspace cache to Drive: {archive_name}")
+                  print(f"Saved reusable split-mode workspace cache to Drive: {archive_name}")
               except Exception as error:
                   print(f"[WARN] Could not save optional Drive workspace cache: {error}", flush=True)
 
@@ -1803,6 +1871,20 @@ jobs:
           }
           upload_replace(os.environ["IPA_PATH"], os.environ["IPA_NAME"], ipa_props)
           PY
+
+      - name: Verify newly created split-mode workspace cache was saved
+        if: inputs.romfs_mode == 'split' && steps.drive-workspace-restore.outputs.restored != 'true' && (steps.build-cache.outputs.cache-hit != 'true' || steps.github-workspace-cache-check.outputs.valid != 'true')
+        env:
+          ARCHIVE_CREATED: ${{ steps.workspace-archive.outputs.created }}
+          ARCHIVE_UPLOADED: ${{ steps.upload-outputs.outputs.workspace_cache_uploaded }}
+        run: |
+          set -euo pipefail
+          if [[ "$ARCHIVE_CREATED" != "true" || "$ARCHIVE_UPLOADED" != "true" ]]; then
+            echo "::error::The uncached split-mode build completed without saving its reusable Google Drive workspace archive."
+            echo "The next run would not have a durable workspace to reuse. Check the Create reusable split-mode workspace cache archive and Upload IPA and replace existing Drive files steps."
+            exit 1
+          fi
+          echo "Verified: the complete split-mode workspace archive was created and uploaded to Google Drive for the next run."
 
       - name: Report detected game profile memory settings
         if: always()
@@ -1839,8 +1921,10 @@ jobs:
           BUILD_RESULT: ${{ job.status }}
           BUILD_TYPE: ${{ inputs.build_type }}
           ROMFS_MODE: ${{ inputs.romfs_mode }}
+          WORKSPACE_CACHE_RECOVERY: ${{ inputs.workspace_cache_recovery }}
           CACHE_HIT: ${{ steps.build-cache.outputs.cache-hit }}
           CACHE_MATCHED_KEY: ${{ steps.build-cache.outputs.cache-matched-key }}
+          GITHUB_WORKSPACE_CACHE_VALID: ${{ steps.github-workspace-cache-check.outputs.valid }}
           CACHE_ELIGIBLE: ${{ steps.cache-size.outputs.eligible }}
           PYTHON_DEPS_CACHE_HIT: ${{ steps.python-deps-cache.outputs.cache-hit }}
           PYTHON_DEPS_CACHE_VALID: ${{ steps.python-deps-check.outputs.valid }}
@@ -1886,6 +1970,7 @@ jobs:
             echo "App label: ${GAME_NAME:-not-detected}"
             echo "Texture path: ${BUILD_TYPE:-unknown}"
             echo "RomFS output mode: ${ROMFS_MODE:-unknown}"
+            echo "Workspace cache recovery selection: ${WORKSPACE_CACHE_RECOVERY:-stop}"
             echo "Detected game package files: ${PACKAGE_COUNT:-not-determined}"
             echo "Existing RomFS.img found in Drive: ${ROMFS_DETECTED:-not-determined}"
             echo "Existing RomFS metadata exactly matches the detected title/input set: ${ROMFS_METADATA_MATCH:-not-determined}"
@@ -1895,6 +1980,7 @@ jobs:
             echo "Reusable workspace archive uploaded to Drive: ${DRIVE_WORKSPACE_CACHE_UPLOADED:-false}"
             echo "Existing IPA found for replacement: ${EXISTING_IPA_DETECTED:-not-determined}"
             echo "GitHub build-workspace cache: $CACHE_STATUS"
+            echo "GitHub workspace cache passed structure validation: ${GITHUB_WORKSPACE_CACHE_VALID:-false}"
             echo "Python dependency environment cache hit: ${PYTHON_DEPS_CACHE_HIT:-false}"
             echo "Python dependency environment valid after restore: ${PYTHON_DEPS_CACHE_VALID:-not-checked}"
             echo "Homebrew download cache hit: ${HOMEBREW_CACHE_HIT:-false}"
@@ -1908,7 +1994,7 @@ jobs:
             if [[ "${TARGET_TITLE_ID:-}" == "0100A21017C42000" ]]; then
               echo "Another Crab's Treasure override: mem_reserve=0x200000000; mem_alias=0x1d8000000"
             fi
-            echo "Reuse note: normal-sized workspaces use the GitHub Actions cache. Oversized split-mode workspaces use a Google Drive archive matched by Title ID, exact package fingerprint, BC/No-BC mode, split mode, source commit, and manifest. The archive carries extracted ExeFS/RomFS, rewritten modules, shader packages and split outputs, compiled shader libraries, profiles, and NXNative stage fingerprints; restored fingerprints let NXNative skip unchanged long stages. The standalone Drive RomFS.img alone is not enough to skip extraction and shader compilation. When an existing RomFS.img exactly matches the current inputs but no complete workspace cache can be restored, the workflow stops before rebuilding so it does not unexpectedly spend hours rebuilding the shaders. The separate file remains named exactly RomFS.img."
+            echo "Reuse note: normal-sized workspaces use the GitHub Actions cache, including valid restore-key matches. Split-mode workspaces also use a Google Drive archive matched by Title ID, exact package fingerprint, BC/No-BC mode, split mode, source commit, and verified archive manifest. Drive lookup searches the source and output folder trees, all-drive metadata, and the exact deterministic archive name. The archive carries extracted ExeFS/RomFS, rewritten modules, shader packages and split outputs, compiled shader libraries, profiles, and NXNative stage fingerprints; restored fingerprints let NXNative skip unchanged long stages. The standalone Drive RomFS.img alone is not enough to skip extraction and shader compilation. If a matching RomFS.img exists but no complete workspace cache can be restored, the default policy stops before rebuilding. Selecting rebuild-and-save authorizes one full recovery build and requires the resulting workspace archive to be uploaded. The separate file remains named exactly RomFS.img."
             echo
             if [[ "${TARGET_TITLE_ID:-}" == "01006F301AE9C000" ]]; then
               echo "Grounded has no committed profile in the pinned NXNative source table. NXNative surveys it and creates a provisional profile; this is best-effort and may not boot. The uploaded survey, generated profile, runtime logs, and SDK patch-match reports are retained for diagnosis."
