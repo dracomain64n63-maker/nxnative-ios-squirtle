@@ -1477,6 +1477,192 @@ jobs:
             echo "Single-IPA mode selected; game data is bundled inside the IPA."
           fi
 
+      - name: Disassemble Grounded crash sites from the exact game executable
+        if: always() && steps.detect-game.outputs.title_id == '01006F301AE9C000'
+        continue-on-error: true
+        env:
+          TITLE_ID: ${{ steps.detect-game.outputs.title_id }}
+          WORK_DIR: ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace
+          REPO_DIR: ${{ github.workspace }}/nxnative
+          REPORT_PATH: ${{ runner.temp }}/nxnative-universal/grounded-crash-disassembly.txt
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname "$REPORT_PATH")"
+          "$RUNNER_TEMP/nx-venv/bin/python" - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          report = Path(os.environ["REPORT_PATH"])
+          work = Path(os.environ["WORK_DIR"])
+          repo = Path(os.environ["REPO_DIR"])
+          expected_prefix = "b46b22d9"
+          sites = [
+              ("fault_pc", 0xC2263C),
+              ("fault_lr", 0xC226B0),
+              ("frame_0", 0xC2102C),
+              ("frame_1", 0x471704),
+              ("frame_2", 0x470FD0),
+              ("frame_3", 0xCB0CF0),
+              ("frame_4", 0xCB0C80),
+              ("frame_5", 0xCB0B04),
+              ("frame_6", 0x6E0728),
+              ("frame_7", 0x35A9460),
+              ("frame_8", 0x35AB7C0),
+              ("frame_9", 0xF977FC),
+              ("frame_10", 0x1083ADC),
+              ("frame_11", 0xB7C640),
+              ("frame_12", 0x20FED98),
+          ]
+          lines = [
+              "Grounded crash-site disassembly",
+              "Title ID: 01006F301AE9C000",
+              "Crash-log main build-ID prefix: " + expected_prefix,
+              "Offsets are module-relative, matching NXNative's crash-log convention.",
+              "This is read-only analysis; it does not modify the game executable or IPA.",
+              "",
+          ]
+
+          try:
+              sys.path.insert(0, str(repo / "dm/tools"))
+              import nso
+              import nso_syms
+              from capstone import Cs, CS_ARCH_ARM64
+          except Exception as error:
+              lines.append(f"ERROR: could not load NXNative NSO/Capstone analysis modules: {error!r}")
+              report.write_text("\n".join(lines) + "\n", encoding="utf-8")
+              print("\n".join(lines), flush=True)
+              raise SystemExit(0)
+
+          main_files = sorted((work / "extract").glob("v*/ExeFS/main"))
+          if not main_files:
+              lines.append(f"ERROR: no extracted main NSO found under {work / 'extract'}")
+          else:
+              loaded = []
+              for path in main_files:
+                  try:
+                      module = nso.read(str(path))
+                      loaded.append((path, module))
+                  except Exception as error:
+                      lines.append(f"ERROR reading {path}: {error!r}")
+              exact = [item for item in loaded if item[1].build_id.hex().lower().startswith(expected_prefix)]
+              selected = exact if exact else loaded
+              lines.append(f"Extracted main NSO candidates: {len(main_files)}")
+              lines.append(f"Exact build-ID prefix match: {'yes' if exact else 'NO'}")
+              if not exact:
+                  lines.append("WARNING: no extracted main matched the crash-log build ID; disassemblies below are not confirmed as the crashed build.")
+              md = Cs(CS_ARCH_ARM64, 0)
+              md.detail = True
+
+              for path, module in selected:
+                  text_offset, text_size = module.segments[0]
+                  text_end = text_offset + text_size
+                  build_id = module.build_id.hex().lower()
+                  lines.extend([
+                      "",
+                      "============================================================",
+                      f"File: {path}",
+                      f"Build ID: {build_id}",
+                      f"Exact crash-build match: {'yes' if build_id.startswith(expected_prefix) else 'no'}",
+                      f"Text segment: {text_offset:#x} .. {text_end:#x} ({text_size:,} bytes)",
+                  ])
+
+                  symbols = {}
+                  try:
+                      symbols = nso_syms.defined(module.image)
+                  except Exception as error:
+                      lines.append(f"Dynamic symbols unavailable: {error!r}")
+
+                  patch_dir = work / ("patched_" + path.parent.parent.name)
+                  changed_path = patch_dir / "main.changed.tsv"
+                  changed_ranges = []
+                  if changed_path.is_file():
+                      for row in changed_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                          if not row or row.startswith("#"):
+                              continue
+                          fields = row.split("\t")
+                          if len(fields) < 2:
+                              continue
+                          try:
+                              changed_ranges.append((int(fields[0], 0), int(fields[1], 0)))
+                          except ValueError:
+                              continue
+                      lines.append(f"Rewriter changed-text ranges: {len(changed_ranges)}")
+                  else:
+                      lines.append("Rewriter changed.tsv: unavailable")
+
+                  fixups_path = patch_dir / "main.fixups.tsv"
+                  if fixups_path.is_file():
+                      lines.append("Relevant rewriter layout/profile fixups:")
+                      for row in fixups_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                          if row.startswith(("# PATCH_OFF", "# TEXT_END", "# RO_OFF", "# DATA_OFF", "# UE_MALLOC", "# UE_REGION", "# FPS_")):
+                              lines.append("  " + row)
+                  match_path = patch_dir / "main.match.tsv"
+                  if match_path.is_file():
+                      lines.append("Grounded main patch-match report:")
+                      lines.extend("  " + row for row in match_path.read_text(encoding="utf-8", errors="replace").splitlines()[:120])
+                  else:
+                      lines.append("Grounded main patch-match report: unavailable")
+
+                  patched_main_path = patch_dir / "main.patched.bin"
+                  runtime_image = None
+                  if patched_main_path.is_file():
+                      runtime_image = patched_main_path.read_bytes()
+                      if len(runtime_image) < text_end:
+                          lines.append(
+                              f"Rewritten main image is shorter than the original text segment: "
+                              f"{len(runtime_image):#x} < {text_end:#x}; not using it for disassembly."
+                          )
+                          runtime_image = None
+                      else:
+                          lines.append(f"Rewritten main image: {patched_main_path} ({len(runtime_image):,} bytes)")
+                  else:
+                      lines.append(f"Rewritten main image unavailable: {patched_main_path}")
+
+                  original_image = bytes(module.image)
+                  images_to_show = [("original extracted NSO", original_image)]
+                  if runtime_image is not None:
+                      images_to_show.append(("rewritten main used by NXNative", runtime_image))
+
+                  for label, address in sites:
+                      lines.append("")
+                      lines.append(f"--- {label}: main+{address:#x} ---")
+                      if not (text_offset <= address < text_end):
+                          lines.append("Address is outside the executable text segment; not disassembled.")
+                          continue
+                      changed = any(start <= address < start + length for start, length in changed_ranges)
+                      lines.append("Rewriter changed.tsv status: " + ("TARGET FALLS INSIDE A MODIFIED TEXT RANGE" if changed else "no changed.tsv range covers this address"))
+                      owners = [
+                          (name, value, size)
+                          for name, (value, size) in symbols.items()
+                          if size and value <= address < value + size
+                      ]
+                      if owners:
+                          for name, value, size in sorted(owners, key=lambda item: item[2])[:3]:
+                              lines.append(f"Dynamic symbol: {name} at {value:#x}, size {size:#x}")
+                      else:
+                          lines.append("Dynamic symbol: no containing exported/defined symbol")
+                      start = max(text_offset, address - 0x30) & ~0x3
+                      end = min(text_end, address + 0x44)
+                      for image_name, image_data in images_to_show:
+                          lines.append(f"  [{image_name}]")
+                          instructions = list(md.disasm(image_data[start:end], start))
+                          for instruction in instructions:
+                              marker = ">>" if instruction.address == address else "  "
+                              lines.append(f"{marker} {instruction.address:#010x}: {instruction.mnemonic:<9} {instruction.op_str}")
+                          target = next((item for item in instructions if item.address == address), None)
+                          if target is None:
+                              lines.append("  WARNING: Capstone could not decode the target instruction.")
+                      if runtime_image is not None and address + 4 <= len(runtime_image) and address + 4 <= len(original_image):
+                          old_word = original_image[address:address + 4]
+                          new_word = runtime_image[address:address + 4]
+                          lines.append(f"Instruction bytes original → rewritten: {old_word.hex()} → {new_word.hex()}")
+
+          report.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print("\n".join(lines), flush=True)
+          print(f"Grounded crash disassembly saved to: {report}", flush=True)
+          PY
+
       - name: Verify Another Crab's Treasure memory profile
         if: success() && steps.detect-game.outputs.title_id == '0100A21017C42000'
         env:
@@ -1555,6 +1741,7 @@ jobs:
           SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
         run: |
           set -euo pipefail
+          echo "created=false" >> "$GITHUB_OUTPUT"
           trap 'rm -f "$WORK_DIR/workspace-cache-manifest.json" "$ARCHIVE_PATH"; exit 1' ERR
           test -d "$WORK_DIR" || { echo "::error::NXNative workspace is missing; cannot create a reusable cache archive"; exit 1; }
           "$RUNNER_TEMP/nx-venv/bin/python" - <<'PY'
@@ -1608,6 +1795,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "workspace_cache_uploaded=false" >> "$GITHUB_OUTPUT"
+          echo "workspace_cache_error=not-attempted" >> "$GITHUB_OUTPUT"
           test -n "$OUTPUT_FOLDER_ID" || { echo "::error::Output folder ID was not resolved"; exit 1; }
           test -s "$IPA_PATH" || { echo "::error::No validated IPA is available"; exit 1; }
           if [[ "$ROMFS_MODE" == "split" ]]; then
@@ -1696,11 +1884,221 @@ jobs:
                   api_json(url, method="PATCH", body={"trashed": True})
                   print(f"Moved duplicate output for {name} to Drive trash: {item['id']}")
 
-          CHUNK_SIZE = 64 * 1024 * 1024  # multiple of Google's 256 KiB resumable-upload granularity.
+          CHUNK_SIZE = 64 * 1024 * 1024  # 256 KiB multiple; large chunks reduce Drive API overhead.
+          MAX_SESSION_RESTARTS = 3
+
+          class RestartUpload(RuntimeError):
+              pass
+
+          def http_error_detail(error):
+              try:
+                  body = error.read().decode("utf-8", "replace").strip()
+              except Exception:
+                  body = ""
+              return f"HTTP {error.code} {error.reason}" + (f": {body[:1200]}" if body else "")
+
+          def parse_upload_response(status, body):
+              if status in (200, 201):
+                  try:
+                      return json.loads(body) if body else {}
+                  except (TypeError, ValueError) as error:
+                      raise RuntimeError(f"Drive reported upload completion but returned invalid JSON: {error}")
+              return None
+
+          def offset_from_headers(headers):
+              value = headers.get("Range", "")
+              if not value:
+                  return 0
+              try:
+                  return int(value.rsplit("-", 1)[1]) + 1
+              except (IndexError, ValueError):
+                  raise RuntimeError(f"Google Drive returned an invalid resumable-upload Range header: {value!r}")
+
+          def query_upload_status(session_url, size):
+              request = urllib.request.Request(
+                  session_url,
+                  data=b"",
+                  method="PUT",
+                  headers={
+                      "Authorization": "Bearer " + access_token(),
+                      "Content-Length": "0",
+                      "Content-Range": f"bytes */{size}",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=180) as response:
+                      body = response.read()
+                      return response.status, body, response.headers
+              except urllib.error.HTTPError as error:
+                  if error.code == 308:
+                      return 308, b"", error.headers
+                  if error.code in (404, 410):
+                      raise RestartUpload(f"resumable-upload session expired or disappeared ({http_error_detail(error)})")
+                  if 400 <= error.code < 500:
+                      raise RestartUpload(f"Drive rejected the resumable-upload status check ({http_error_detail(error)})")
+                  raise RuntimeError(http_error_detail(error))
+
+          def initiate_upload_session(endpoint, method, metadata, size):
+              request = urllib.request.Request(
+                  endpoint,
+                  data=json.dumps(metadata).encode(),
+                  method=method,
+                  headers={
+                      "Authorization": "Bearer " + access_token(),
+                      "Content-Type": "application/json; charset=UTF-8",
+                      "X-Upload-Content-Type": "application/octet-stream",
+                      "X-Upload-Content-Length": str(size),
+                  },
+              )
+              last_error = None
+              for attempt in range(1, 5):
+                  try:
+                      with urllib.request.urlopen(request, timeout=180) as response:
+                          session_url = response.headers.get("Location")
+                      if not session_url:
+                          raise RuntimeError("Google Drive did not return a resumable upload URL")
+                      return session_url
+                  except urllib.error.HTTPError as error:
+                      detail = http_error_detail(error)
+                      # A new session can resolve stale-session and rate-limit 4xx errors.
+                      if 400 <= error.code < 500:
+                          raise RestartUpload(f"Drive rejected resumable-upload initiation ({detail})")
+                      last_error = detail
+                  except (urllib.error.URLError, TimeoutError, OSError, RuntimeError) as error:
+                      last_error = str(error)
+                  print(f"Drive upload-session initiation attempt {attempt}/4 failed: {last_error}", flush=True)
+                  if attempt < 4:
+                      time.sleep(min(5 * attempt, 20))
+              raise RuntimeError(f"Could not start a Google Drive resumable upload session: {last_error}")
+
+          def upload_session(session_url, local_path, size, remote_name):
+              offset = 0
+              no_progress = 0
+              with local_path.open("rb") as source:
+                  while offset < size:
+                      source.seek(offset)
+                      chunk = source.read(min(CHUNK_SIZE, size - offset))
+                      if not chunk:
+                          raise RuntimeError(f"Unexpected end of file while uploading {remote_name} at byte {offset}")
+                      end = offset + len(chunk) - 1
+                      request = urllib.request.Request(
+                          session_url,
+                          data=chunk,
+                          method="PUT",
+                          headers={
+                              "Authorization": "Bearer " + access_token(),
+                              "Content-Length": str(len(chunk)),
+                              "Content-Range": f"bytes {offset}-{end}/{size}",
+                          },
+                      )
+                      try:
+                          with urllib.request.urlopen(request, timeout=900) as response:
+                              body = response.read()
+                              if response.headers.get("Location"):
+                                  session_url = response.headers["Location"]
+                              completed = parse_upload_response(response.status, body)
+                              if completed is not None:
+                                  return completed
+                              status = response.status
+                              headers = response.headers
+                      except urllib.error.HTTPError as error:
+                          if error.code == 308:
+                              status, headers = 308, error.headers
+                              if headers.get("Location"):
+                                  session_url = headers["Location"]
+                          elif 400 <= error.code < 500:
+                              raise RestartUpload(f"Drive invalidated/rejected the upload session ({http_error_detail(error)})")
+                          else:
+                              status, headers = None, None
+                              transport_error = http_error_detail(error)
+                      except (urllib.error.URLError, TimeoutError, OSError) as error:
+                          status, headers = None, None
+                          transport_error = str(error)
+
+                      if status == 308:
+                          received = offset_from_headers(headers)
+                          if received < 0 or received > size:
+                              raise RuntimeError(f"Google Drive reported an impossible upload offset {received} for {size} bytes")
+                          if received == offset:
+                              no_progress += 1
+                              if no_progress >= 8:
+                                  raise RuntimeError(
+                                      f"Google Drive made no upload progress for {remote_name} at byte {offset} after 8 attempts"
+                                  )
+                          else:
+                              no_progress = 0
+                          offset = received
+                          print(f"{remote_name}: Drive acknowledged {offset:,} / {size:,} bytes", flush=True)
+                          continue
+                      if status is not None:
+                          raise RuntimeError(f"Google Drive returned unexpected HTTP {status} while uploading {remote_name}")
+
+                      # A lost response or 5xx can mean Drive accepted some/all of the chunk.
+                      # Query the session instead of blindly resending or assuming the whole chunk arrived.
+                      print(f"{remote_name}: chunk response was interrupted ({transport_error}); checking Drive upload state", flush=True)
+                      last_probe_error = None
+                      for probe_attempt in range(1, 5):
+                          try:
+                              probe_status, probe_body, probe_headers = query_upload_status(session_url, size)
+                              if probe_headers.get("Location"):
+                                  session_url = probe_headers["Location"]
+                              completed = parse_upload_response(probe_status, probe_body)
+                              if completed is not None:
+                                  return completed
+                              if probe_status != 308:
+                                  raise RuntimeError(f"Unexpected Drive upload status response: HTTP {probe_status}")
+                              received = offset_from_headers(probe_headers)
+                              if received < 0 or received > size:
+                                  raise RuntimeError(f"Google Drive reported an impossible upload offset {received} for {size} bytes")
+                              if received == offset:
+                                  no_progress += 1
+                                  if no_progress >= 8:
+                                      raise RuntimeError(
+                                          f"Google Drive made no upload progress for {remote_name} at byte {offset} after repeated retries"
+                                      )
+                              else:
+                                  no_progress = 0
+                              offset = received
+                              break
+                          except RestartUpload:
+                              raise
+                          except Exception as error:
+                              last_probe_error = str(error)
+                              print(f"{remote_name}: upload-status check {probe_attempt}/4 failed: {last_probe_error}", flush=True)
+                              if probe_attempt < 4:
+                                  time.sleep(min(5 * probe_attempt, 20))
+                      else:
+                          raise RuntimeError(
+                              f"Could not verify Google Drive upload progress for {remote_name}: {last_probe_error or transport_error}"
+                          )
+                      print(f"{remote_name}: resumed at byte {offset:,} / {size:,}", flush=True)
+              raise RuntimeError(f"Drive upload ended without a completed response for {remote_name}")
+
+          def verify_uploaded_file(result, remote_name, size, local_md5, fallback_id=None):
+              file_id = (result or {}).get("id") or fallback_id
+              if not file_id:
+                  raise RuntimeError(f"Google Drive completed {remote_name} but returned no file ID")
+              metadata = result or {}
+              if not metadata.get("md5Checksum") or not metadata.get("size"):
+                  url = "https://www.googleapis.com/drive/v3/files/%s?supportsAllDrives=true&fields=id,name,size,md5Checksum,appProperties" % urllib.parse.quote(file_id, safe="")
+                  metadata = api_json(url)
+              drive_size = int(metadata.get("size", -1))
+              drive_md5 = str(metadata.get("md5Checksum", "")).lower()
+              if drive_size != size:
+                  raise RuntimeError(
+                      f"Google Drive size verification failed for {remote_name}: Drive has {drive_size:,} bytes, expected {size:,}"
+                  )
+              if not drive_md5 or drive_md5 != local_md5.lower():
+                  raise RuntimeError(
+                      f"Google Drive MD5 verification failed for {remote_name}: Drive returned {drive_md5 or 'no MD5'}, expected {local_md5}"
+                  )
+              return file_id
 
           def upload_replace(local_path, remote_name, app_properties):
               local_path = Path(local_path)
               size = local_path.stat().st_size
+              if size <= 0:
+                  raise RuntimeError(f"Refusing to upload an empty file: {remote_name}")
               md5 = hashlib.md5()
               with local_path.open("rb") as source:
                   for chunk in iter(lambda: source.read(8 * 1024 * 1024), b""):
@@ -1738,99 +2136,47 @@ jobs:
                       target = None
               else:
                   target = same_name[0] if same_name else None
-              if target and target.get("md5Checksum", "").lower() == local_md5.lower():
+              if target and target.get("md5Checksum", "").lower() == local_md5.lower() and int(target.get("size", -1)) == size:
                   url = "https://www.googleapis.com/drive/v3/files/%s?supportsAllDrives=true" % target["id"]
                   api_json(url, method="PATCH", body={"name": remote_name, "appProperties": app_properties})
-                  print(f"Unchanged {remote_name}: keeping the existing Drive file (MD5 matches).")
+                  verify_uploaded_file(target, remote_name, size, local_md5, fallback_id=target["id"])
+                  print(f"Unchanged {remote_name}: keeping the existing Drive file (size and MD5 match).")
                   trash_duplicates(remote_name, target["id"], title_scoped=title_scoped)
                   return target["id"]
 
               metadata = {"name": remote_name, "appProperties": app_properties}
               if target:
-                  endpoint = "https://www.googleapis.com/upload/drive/v3/files/%s?uploadType=resumable&supportsAllDrives=true&fields=id,name,size,md5Checksum,appProperties" % target["id"]
+                  endpoint = "https://www.googleapis.com/upload/drive/v3/files/%s?uploadType=resumable&supportsAllDrives=true&fields=id,name,size,md5Checksum,appProperties" % urllib.parse.quote(target["id"], safe="")
                   method = "PATCH"
               else:
                   metadata["parents"] = [FOLDER]
                   endpoint = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id,name,size,md5Checksum,appProperties"
                   method = "POST"
 
-              request = urllib.request.Request(
-                  endpoint,
-                  data=json.dumps(metadata).encode(),
-                  method=method,
-                  headers={
-                      "Authorization": "Bearer " + access_token(),
-                      "Content-Type": "application/json; charset=UTF-8",
-                      "X-Upload-Content-Type": "application/octet-stream",
-                      "X-Upload-Content-Length": str(size),
-                  },
-              )
-              with urllib.request.urlopen(request, timeout=120) as response:
-                  session_url = response.headers.get("Location")
-              if not session_url:
-                  raise RuntimeError("Google Drive did not return a resumable upload URL")
-
-              def send(data, content_range):
-                  req = urllib.request.Request(
-                      session_url,
-                      data=data,
-                      method="PUT",
-                      headers={
-                          "Authorization": "Bearer " + access_token(),
-                          "Content-Length": str(len(data)),
-                          "Content-Range": content_range,
-                      },
-                  )
-                  try:
-                      with urllib.request.urlopen(req, timeout=900) as response:
-                          return response.status, response.read(), response.headers
-                  except urllib.error.HTTPError as error:
-                      if error.code == 308:
-                          return 308, b"", error.headers
-                      raise
-
-              def next_offset(headers):
-                  value = headers.get("Range", "")
-                  return int(value.rsplit("-", 1)[1]) + 1 if value else 0
-
-              offset = 0
+              last_error = None
               result = None
-              with local_path.open("rb") as source:
-                  while offset < size:
-                      source.seek(offset)
-                      chunk = source.read(min(CHUNK_SIZE, size - offset))
-                      if not chunk:
-                          raise RuntimeError(f"Unexpected end of file while uploading {remote_name}")
-                      end = offset + len(chunk) - 1
-                      for attempt in range(1, 7):
-                          try:
-                              status, body, headers = send(chunk, f"bytes {offset}-{end}/{size}")
-                              if status in (200, 201):
-                                  result = json.loads(body)
-                                  offset = size
-                              else:
-                                  offset = next_offset(headers)
-                              break
-                          except Exception as error:
-                              print(f"{remote_name}: upload attempt {attempt}/6 failed: {error}", flush=True)
-                              if attempt == 6:
-                                  raise
-                              time.sleep(5 * attempt)
-                              status, body, headers = send(b"", f"bytes */{size}")
-                              if status in (200, 201):
-                                  result = json.loads(body)
-                                  offset = size
-                              else:
-                                  offset = next_offset(headers)
-                      print(f"{remote_name}: uploaded {offset:,} / {size:,} bytes", flush=True)
-                      if result is not None:
-                          break
-
+              for session_attempt in range(1, MAX_SESSION_RESTARTS + 1):
+                  try:
+                      session_url = initiate_upload_session(endpoint, method, metadata, size)
+                      result = upload_session(session_url, local_path, size, remote_name)
+                      break
+                  except RestartUpload as error:
+                      last_error = str(error)
+                      print(
+                          f"{remote_name}: resumable session {session_attempt}/{MAX_SESSION_RESTARTS} must be restarted: {last_error}",
+                          flush=True,
+                      )
+                      if session_attempt == MAX_SESSION_RESTARTS:
+                          raise RuntimeError(
+                              f"Google Drive could not upload {remote_name} after {MAX_SESSION_RESTARTS} fresh resumable sessions: {last_error}"
+                          )
+                      time.sleep(3 * session_attempt)
               if result is None:
-                  raise RuntimeError(f"Drive upload ended without a completed response for {remote_name}")
-              print(f"Drive file replaced/uploaded: {remote_name} (ID {result.get('id', 'unknown')})")
-              trash_duplicates(remote_name, result["id"], title_scoped=title_scoped)
-              return result["id"]
+                  raise RuntimeError(f"Google Drive upload did not complete for {remote_name}: {last_error or 'unknown error'}")
+              uploaded_id = verify_uploaded_file(result, remote_name, size, local_md5, fallback_id=(target or {}).get("id"))
+              print(f"Drive file replaced/uploaded and checksum-verified: {remote_name} (ID {uploaded_id})", flush=True)
+              trash_duplicates(remote_name, uploaded_id, title_scoped=title_scoped)
+              return uploaded_id
 
           # In split mode, put the matching game-data image in Drive first.
           # The old IPA is not replaced until the new IPA and its RomFS upload succeed.
@@ -1860,9 +2206,14 @@ jobs:
                   upload_replace(archive_path, archive_name, archive_props)
                   with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
                       output.write("workspace_cache_uploaded=true\n")
-                  print(f"Saved reusable split-mode workspace cache to Drive: {archive_name}")
+                      output.write("workspace_cache_error=\n")
+                  print(f"Saved and checksum-verified reusable split-mode workspace cache to Drive: {archive_name}", flush=True)
               except Exception as error:
-                  print(f"[WARN] Could not save optional Drive workspace cache: {error}", flush=True)
+                  detail = " ".join(str(error).split()).replace("\r", " ").replace("\n", " ")[:1500]
+                  with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+                      output.write("workspace_cache_uploaded=false\n")
+                      output.write(f"workspace_cache_error={detail}\n")
+                  print(f"::error::Could not save reusable Drive workspace cache: {detail}", flush=True)
 
           ipa_props = {
               "nxnative_title_id": TITLE_ID,
@@ -1876,12 +2227,18 @@ jobs:
         if: inputs.romfs_mode == 'split' && steps.drive-workspace-restore.outputs.restored != 'true' && (steps.build-cache.outputs.cache-hit != 'true' || steps.github-workspace-cache-check.outputs.valid != 'true')
         env:
           ARCHIVE_CREATED: ${{ steps.workspace-archive.outputs.created }}
+          ARCHIVE_OUTCOME: ${{ steps.workspace-archive.outcome }}
           ARCHIVE_UPLOADED: ${{ steps.upload-outputs.outputs.workspace_cache_uploaded }}
+          ARCHIVE_ERROR: ${{ steps.upload-outputs.outputs.workspace_cache_error }}
         run: |
           set -euo pipefail
           if [[ "$ARCHIVE_CREATED" != "true" || "$ARCHIVE_UPLOADED" != "true" ]]; then
             echo "::error::The uncached split-mode build completed without saving its reusable Google Drive workspace archive."
-            echo "The next run would not have a durable workspace to reuse. Check the Create reusable split-mode workspace cache archive and Upload IPA and replace existing Drive files steps."
+            echo "Archive creation step outcome: ${ARCHIVE_OUTCOME:-unknown}; created output: ${ARCHIVE_CREATED:-missing}."
+            if [[ -n "${ARCHIVE_ERROR:-}" && "$ARCHIVE_ERROR" != "not-attempted" ]]; then
+              echo "Google Drive archive upload error: $ARCHIVE_ERROR"
+            fi
+            echo "The IPA upload is handled separately; do not assume the workspace cache was saved."
             exit 1
           fi
           echo "Verified: the complete split-mode workspace archive was created and uploaded to Google Drive for the next run."
@@ -2020,6 +2377,7 @@ jobs:
           path: |
             ${{ runner.temp }}/nxnative-universal/build-report.txt
             ${{ runner.temp }}/nxnative-universal/build.log
+            ${{ runner.temp }}/nxnative-universal/grounded-crash-disassembly.txt
             ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace/logs/**
             ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace/profile/**
             ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace/patched*/**/*.match.tsv
