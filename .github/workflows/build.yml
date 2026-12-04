@@ -913,7 +913,7 @@ jobs:
           print(f"Existing IPA found for replacement: {bool(ipa_files)}")
           PY
 
-      - name: Find oversized-game workspace cache in Google Drive
+      - name: Find reusable NXNative workspace cache in Google Drive
         id: drive-workspace-cache
         if: inputs.romfs_mode == 'split'
         env:
@@ -921,6 +921,7 @@ jobs:
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
           OUTPUT_FOLDER_ID: ${{ steps.download.outputs.output_folder_id }}
+          INPUT_FOLDER_ID: ${{ inputs.drive_folder_id }}
           TITLE_ID: ${{ steps.detect-game.outputs.title_id }}
           INPUTS_HASH: ${{ steps.download.outputs.inputs_hash }}
           BUILD_TYPE: ${{ inputs.build_type }}
@@ -947,29 +948,71 @@ jobs:
               token["time"] = time.time()
               return token["value"]
 
-          folder = os.environ["OUTPUT_FOLDER_ID"].strip()
+          output_folder = os.environ["OUTPUT_FOLDER_ID"].strip()
+          input_folder = os.environ.get("INPUT_FOLDER_ID", "").strip()
           title = os.environ["TITLE_ID"].strip().upper()
           inputs_hash = os.environ["INPUTS_HASH"].strip()
           build_type = os.environ["BUILD_TYPE"].strip()
           source_commit = os.environ["SOURCE_COMMIT"].strip()
           name = f"nxnative-workspace-{title}-{build_type}-{inputs_hash}-{source_commit}.tar.zst"
-          params = {
-              "q": "'%s' in parents and trashed=false" % folder.replace("'", "\\'"),
-              "fields": "nextPageToken,files(id,name,size,md5Checksum,appProperties)",
+
+          # The archive may have been saved in a prior run's output folder. Search
+          # both the current output folder and the source game folder (recursively),
+          # then Drive's appProperties index globally, so moving the output folder
+          # does not orphan a cache.
+          roots = list(dict.fromkeys(x for x in (output_folder, input_folder) if x))
+          pending = list(roots)
+          visited = set()
+          found = []
+          while pending:
+              folder = pending.pop(0)
+              if folder in visited:
+                  continue
+              visited.add(folder)
+              params = {
+                  "q": "'%s' in parents and trashed=false" % folder.replace("'", "\\'"),
+                  "fields": "nextPageToken,files(id,name,size,md5Checksum,mimeType,appProperties)",
+                  "pageSize": 1000,
+                  "supportsAllDrives": "true",
+                  "includeItemsFromAllDrives": "true",
+              }
+              while True:
+                  url = "https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(params)
+                  request = urllib.request.Request(url, headers={"Authorization": "Bearer " + access_token()})
+                  with urllib.request.urlopen(request, timeout=120) as response:
+                      page = json.load(response)
+                  for item in page.get("files", []):
+                      if item.get("mimeType") == "application/vnd.google-apps.folder":
+                          child = item.get("id")
+                          if child and child not in visited:
+                              pending.append(child)
+                      else:
+                          found.append(item)
+                  next_token = page.get("nextPageToken")
+                  if not next_token:
+                      break
+                  params["pageToken"] = next_token
+          # Also query Drive's appProperties index globally. This catches a cache
+          # saved in a different folder by an earlier workflow configuration.
+          global_params = {
+              "q": "appProperties has { key='nxnative_title_id' and value='%s' } and trashed=false" % title,
+              "fields": "nextPageToken,files(id,name,size,md5Checksum,mimeType,appProperties)",
               "pageSize": 1000,
               "supportsAllDrives": "true",
               "includeItemsFromAllDrives": "true",
           }
-          found = []
           while True:
-              url = "https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(params)
+              url = "https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(global_params)
               request = urllib.request.Request(url, headers={"Authorization": "Bearer " + access_token()})
               with urllib.request.urlopen(request, timeout=120) as response:
                   page = json.load(response)
-              found.extend(page.get("files", []))
+              known = {item.get("id") for item in found}
+              found.extend(item for item in page.get("files", []) if item.get("id") not in known)
               next_token = page.get("nextPageToken")
-              if not next_token: break
-              params["pageToken"] = next_token
+              if not next_token:
+                  break
+              global_params["pageToken"] = next_token
+
           expected = {
               "nxnative_title_id": title,
               "nxnative_inputs_hash": inputs_hash,
@@ -986,9 +1029,16 @@ jobs:
               out.write(f"file_name={name if chosen else ''}\n")
               out.write(f"md5={chosen.get('md5Checksum', '') if chosen else ''}\n")
               out.write(f"size={chosen.get('size', '') if chosen else ''}\n")
-          print(f"Matching oversized workspace archive found: {bool(chosen)}")
+          print(f"Searched {len(visited)} Drive folder(s) plus Drive's title-ID appProperties index.")
+          print(f"Matching workspace archive found: {bool(chosen)}")
           if chosen:
               print(f"Archive size: {int(chosen.get('size', 0)):,} bytes; Drive file ID: {chosen['id']}")
+          else:
+              candidates = [f for f in found if f.get("name", "").startswith(f"nxnative-workspace-{title}-")]
+              print(f"Other workspace archives for this game found: {len(candidates)}")
+              for item in candidates[:20]:
+                  props = item.get("appProperties", {})
+                  print("  candidate:", item.get("name"), "inputs=", props.get("nxnative_inputs_hash"), "build=", props.get("nxnative_build_type"), "source=", props.get("nxnative_source_commit"), "version=", props.get("nxnative_workspace_cache_version"))
           PY
 
       - name: Restore NXNative build workspace cache
@@ -1001,7 +1051,7 @@ jobs:
           restore-keys: |
             nxnative-${{ steps.detect-game.outputs.title_id }}-${{ inputs.build_type }}-${{ inputs.romfs_mode }}-
 
-      - name: Restore oversized-game workspace from Google Drive
+      - name: Restore reusable NXNative workspace from Google Drive
         id: drive-workspace-restore
         if: steps.drive-workspace-cache.outputs.found == 'true' && steps.build-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -1424,9 +1474,9 @@ jobs:
             echo "Workspace exceeds the 8 GiB cache safety limit; it will not be saved to GitHub cache."
           fi
 
-      - name: Create oversized-game workspace cache archive
+      - name: Create reusable split-mode workspace cache archive
         id: workspace-archive
-        if: success() && steps.cache-size.outputs.eligible == 'false' && inputs.romfs_mode == 'split' && steps.drive-workspace-restore.outputs.restored != 'true' && (steps.drive-workspace-cache.outputs.found != 'true' || steps.build-cache.outputs.cache-hit != 'true')
+        if: success() && inputs.romfs_mode == 'split' && steps.drive-workspace-restore.outputs.restored != 'true' && steps.build-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         env:
           WORK_DIR: ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace
@@ -1458,7 +1508,7 @@ jobs:
           zstd -t "$ARCHIVE_PATH"
           test -s "$ARCHIVE_PATH"
           echo "created=true" >> "$GITHUB_OUTPUT"
-          echo "Created verified oversized-workspace archive: $(du -h "$ARCHIVE_PATH" | awk '{print $1}')"
+          echo "Created verified reusable workspace archive: $(du -h "$ARCHIVE_PATH" | awk '{print $1}')"
 
       - name: Save NXNative build workspace cache
         if: success() && steps.build-cache.outputs.cache-hit != 'true' && steps.cache-size.outputs.eligible == 'true'
@@ -1839,10 +1889,10 @@ jobs:
             echo "Detected game package files: ${PACKAGE_COUNT:-not-determined}"
             echo "Existing RomFS.img found in Drive: ${ROMFS_DETECTED:-not-determined}"
             echo "Existing RomFS metadata exactly matches the detected title/input set: ${ROMFS_METADATA_MATCH:-not-determined}"
-            echo "Oversized workspace cache found in Drive: ${DRIVE_WORKSPACE_CACHE_FOUND:-false}"
-            echo "Oversized workspace cache restored from Drive: ${DRIVE_WORKSPACE_CACHE_RESTORED:-false}"
-            echo "Oversized workspace archive created locally: ${DRIVE_WORKSPACE_CACHE_ARCHIVE_CREATED:-false}"
-            echo "Oversized workspace archive uploaded to Drive: ${DRIVE_WORKSPACE_CACHE_UPLOADED:-false}"
+            echo "Reusable workspace cache found in Drive: ${DRIVE_WORKSPACE_CACHE_FOUND:-false}"
+            echo "Reusable workspace cache restored from Drive: ${DRIVE_WORKSPACE_CACHE_RESTORED:-false}"
+            echo "Reusable workspace archive created locally: ${DRIVE_WORKSPACE_CACHE_ARCHIVE_CREATED:-false}"
+            echo "Reusable workspace archive uploaded to Drive: ${DRIVE_WORKSPACE_CACHE_UPLOADED:-false}"
             echo "Existing IPA found for replacement: ${EXISTING_IPA_DETECTED:-not-determined}"
             echo "GitHub build-workspace cache: $CACHE_STATUS"
             echo "Python dependency environment cache hit: ${PYTHON_DEPS_CACHE_HIT:-false}"
