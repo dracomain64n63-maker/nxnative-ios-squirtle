@@ -915,7 +915,7 @@ jobs:
 
       - name: Find oversized-game workspace cache in Google Drive
         id: drive-workspace-cache
-        if: inputs.romfs_mode == 'split' && steps.drive-outputs.outputs.romfs_metadata_match == 'true'
+        if: inputs.romfs_mode == 'split'
         env:
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
@@ -1018,11 +1018,30 @@ jobs:
           BUILD_TYPE: ${{ inputs.build_type }}
           SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
           WORK_DIR: ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace
+          STAGED_WORK_DIR: ${{ runner.temp }}/nxnative-universal/nxnative-workspace.restore
           ARCHIVE_PATH: ${{ runner.temp }}/nxnative-universal/workspace-cache.tar.zst
         run: |
           set -euo pipefail
-          trap 'rm -rf "$WORK_DIR"; exit 1' ERR
-          mkdir -p "$(dirname "$ARCHIVE_PATH")"
+          ORIGINAL_EXISTS=false
+          ORIGINAL_MOVED=false
+          BACKUP_WORK_DIR="${WORK_DIR}.previous"
+          cleanup_restore() {
+            local status=$?
+            if [[ "$status" -ne 0 ]]; then
+              rm -rf "$STAGED_WORK_DIR" || true
+              if [[ "$ORIGINAL_MOVED" == "true" ]]; then
+                rm -rf "$WORK_DIR" || true
+                mv "$BACKUP_WORK_DIR" "$WORK_DIR" || true
+              elif [[ "$ORIGINAL_EXISTS" != "true" ]]; then
+                rm -rf "$WORK_DIR" || true
+              fi
+            fi
+            exit "$status"
+          }
+          trap cleanup_restore EXIT
+          if [[ -e "$WORK_DIR" ]]; then ORIGINAL_EXISTS=true; fi
+          rm -rf "$STAGED_WORK_DIR" "$BACKUP_WORK_DIR"
+          mkdir -p "$(dirname "$ARCHIVE_PATH")" "$STAGED_WORK_DIR"
           "$RUNNER_TEMP/nx-venv/bin/python" - <<'PY'
           import hashlib, json, os, time, urllib.parse, urllib.request
           from pathlib import Path
@@ -1053,7 +1072,6 @@ jobs:
           print(f"Verified downloaded workspace cache: {total:,} bytes; MD5 {digest.hexdigest()}")
           PY
           zstd -t "$ARCHIVE_PATH"
-          mkdir -p "$WORK_DIR"
           listing="$RUNNER_TEMP/nxnative-universal/workspace-cache-list.txt"
           zstd -dc "$ARCHIVE_PATH" | tar -tf - > "$listing"
           "$RUNNER_TEMP/nx-venv/bin/python" - "$listing" <<'PY'
@@ -1065,13 +1083,11 @@ jobs:
               if path.is_absolute() or ".." in path.parts:
                   raise SystemExit(f"Unsafe path in workspace cache archive: {name!r}")
           PY
-          rm -rf "$WORK_DIR"
-          mkdir -p "$WORK_DIR"
-          zstd -dc "$ARCHIVE_PATH" | tar -xf - -C "$WORK_DIR"
+          zstd -dc "$ARCHIVE_PATH" | tar -xf - -C "$STAGED_WORK_DIR"
           "$RUNNER_TEMP/nx-venv/bin/python" - <<'PY'
           import json, os
           from pathlib import Path
-          work = Path(os.environ["WORK_DIR"])
+          work = Path(os.environ["STAGED_WORK_DIR"])
           manifest_path = work / "workspace-cache-manifest.json"
           if not manifest_path.is_file(): raise SystemExit("Workspace archive has no manifest")
           manifest = json.loads(manifest_path.read_text())
@@ -1090,8 +1106,25 @@ jobs:
           manifest_path.unlink()
           print(f"Verified workspace cache for {expected['title_id']}; {len(versions)} extracted version(s) are present.")
           PY
+          if [[ -e "$WORK_DIR" ]]; then
+            mv "$WORK_DIR" "$BACKUP_WORK_DIR"
+            ORIGINAL_MOVED=true
+          fi
+          mv "$STAGED_WORK_DIR" "$WORK_DIR"
+          ORIGINAL_MOVED=false
+          rm -rf "$BACKUP_WORK_DIR" || true
+          trap - EXIT
           echo "restored=true" >> "$GITHUB_OUTPUT"
           echo "Restored matching oversized-game workspace. NXNative will validate its own stage fingerprints and should only run stages that are actually stale."
+
+      - name: Prevent an unnecessary full rebuild when an existing RomFS is reusable
+        if: inputs.romfs_mode == 'split' && steps.drive-outputs.outputs.romfs_metadata_match == 'true' && steps.build-cache.outputs.cache-hit != 'true' && steps.drive-workspace-restore.outputs.restored != 'true'
+        run: |
+          set -euo pipefail
+          echo "::error::A matching RomFS.img exists, but no complete NXNative workspace cache was restored."
+          echo "The standalone RomFS.img does not contain the ExeFS, shader split outputs, compiled Metal libraries, or stage fingerprints needed to skip the long build stages."
+          echo "Stopping now instead of silently starting another multi-hour shader build. Keep the old RomFS.img; restore the matching NXNative workspace archive/cache before retrying."
+          exit 1
 
       - name: Apply Another Crab's Treasure memory profile (only for its Title ID)
         if: steps.detect-game.outputs.title_id == '0100A21017C42000'
@@ -1227,14 +1260,13 @@ jobs:
               ;;
           esac
 
-          # Keep NXNative's normal Increased Memory Limit entitlement behavior.
-          # Only the separate SDK-wide address-region patches are disabled above.
+          # Keep NXNative's standard entitlement behavior.
+          # Its reviewed SDK-wide address-region rules remain enabled and match exact fingerprints only.
           unset DM_ENTITLEMENTS || true
 
           "$RUNNER_TEMP/nx-venv/bin/python" scripts/build_ipa_from_nsp.py \
             "$GAME_DIR" \
             -k "$RUNNER_TEMP/prod.keys" \
-            --allow-other-metal \
             --romfs "$ROMFS_ARG" \
             --keep-extracted \
             --work-dir "$WORK_DIR" \
@@ -1394,7 +1426,7 @@ jobs:
 
       - name: Create oversized-game workspace cache archive
         id: workspace-archive
-        if: success() && steps.cache-size.outputs.eligible == 'false' && inputs.romfs_mode == 'split' && steps.drive-workspace-restore.outputs.restored != 'true'
+        if: success() && steps.cache-size.outputs.eligible == 'false' && inputs.romfs_mode == 'split' && steps.drive-workspace-restore.outputs.restored != 'true' && (steps.drive-workspace-cache.outputs.found != 'true' || steps.build-cache.outputs.cache-hit != 'true')
         continue-on-error: true
         env:
           WORK_DIR: ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace
@@ -1728,17 +1760,19 @@ jobs:
           TITLE_ID: ${{ steps.detect-game.outputs.title_id }}
         run: |
           set -euo pipefail
-          PROFILE="nxnative/dm/games/${TITLE_ID:-unknown}/game.tsv"
-          if [[ -f "$PROFILE" ]]; then
-            echo "NXNative profile memory settings:"
-            awk -F '\t' '$1 == "mem_reserve" || $1 == "mem_alias" || $1 == "mem_stack" || $1 == "app_pool" { print $1 " = " $2 }' "$PROFILE"
+          COMMITTED_PROFILE="nxnative/dm/games/${TITLE_ID:-unknown}/game.tsv"
+          GENERATED_PROFILE="$RUNNER_TEMP/nxnative-universal/game-files/nxnative-workspace/profile/${TITLE_ID:-unknown}/game.tsv"
+          if [[ -f "$COMMITTED_PROFILE" ]]; then
+            echo "Committed NXNative game profile: $COMMITTED_PROFILE"
+            awk -F '\t' '$1 == "mem_reserve" || $1 == "mem_alias" || $1 == "mem_stack" || $1 == "app_pool" { print $1 " = " $2 }' "$COMMITTED_PROFILE"
           else
-            PROFILE="$RUNNER_TEMP/nxnative-universal/game-files/nxnative-workspace/profile/${TITLE_ID:-unknown}/game.tsv"
-            if [[ -f "$PROFILE" ]]; then
-              echo "NXNative generated profile memory settings:"
-              awk -F '\t' '$1 == "mem_reserve" || $1 == "mem_alias" || $1 == "mem_stack" || $1 == "app_pool" { print $1 " = " $2 }' "$PROFILE"
+            echo "No committed game profile exists for Title ID ${TITLE_ID:-unknown}."
+            echo "NXNative must survey this game and create a provisional profile; that profile is best-effort and does not guarantee a successful boot."
+            if [[ -f "$GENERATED_PROFILE" ]]; then
+              echo "Generated provisional profile memory settings:"
+              awk -F '\t' '$1 == "mem_reserve" || $1 == "mem_alias" || $1 == "mem_stack" || $1 == "app_pool" { print $1 " = " $2 }' "$GENERATED_PROFILE"
             else
-              echo "No committed or workspace-generated game.tsv profile was found for ${TITLE_ID:-unknown}."
+              echo "No generated game.tsv profile was found; the build may have stopped before profile generation."
             fi
           fi
           if [[ "$TITLE_ID" == "0100A21017C42000" ]]; then
@@ -1824,9 +1858,14 @@ jobs:
             if [[ "${TARGET_TITLE_ID:-}" == "0100A21017C42000" ]]; then
               echo "Another Crab's Treasure override: mem_reserve=0x200000000; mem_alias=0x1d8000000"
             fi
-            echo "Reuse note: normal-sized workspaces use the existing GitHub Actions cache. When the workspace exceeds 8 GiB, split-mode builds can save the complete NXNative workspace (including all extracted RomFS versions, rewritten modules, shader split outputs, shader libraries, profiles, and build fingerprints) as a version- and input-matched archive in Google Drive. A matching archive is restored only when Title ID, package fingerprint, BC/No-BC mode, RomFS mode, and NXNative source commit all match. NXNative then checks its own stage fingerprints and rebuilds only stale stages; unchanged inputs should reach IPA packaging without re-splitting shaders. The separate Drive RomFS.img remains named exactly RomFS.img. If no verified archive exists, the normal build runs."
+            echo "Reuse note: normal-sized workspaces use the GitHub Actions cache. Oversized split-mode workspaces use a Google Drive archive matched by Title ID, exact package fingerprint, BC/No-BC mode, split mode, source commit, and manifest. The archive carries extracted ExeFS/RomFS, rewritten modules, shader packages and split outputs, compiled shader libraries, profiles, and NXNative stage fingerprints; restored fingerprints let NXNative skip unchanged long stages. The standalone Drive RomFS.img alone is not enough to skip extraction and shader compilation. When an existing RomFS.img exactly matches the current inputs but no complete workspace cache can be restored, the workflow stops before rebuilding so it does not unexpectedly spend hours rebuilding the shaders. The separate file remains named exactly RomFS.img."
             echo
-            echo "Compatibility note: a successful IPA build does not guarantee that the detected game will boot or run correctly. NXNative may survey the package and use a provisional profile if no game profile is available."
+            if [[ "${TARGET_TITLE_ID:-}" == "01006F301AE9C000" ]]; then
+              echo "Grounded has no committed profile in the pinned NXNative source table. NXNative surveys it and creates a provisional profile; this is best-effort and may not boot. The uploaded survey, generated profile, runtime logs, and SDK patch-match reports are retained for diagnosis."
+            else
+              echo "Compatibility note: a successful IPA build does not guarantee that every game will boot or run correctly. Games without a committed profile receive a best-effort provisional profile."
+            fi
+            echo "RomFS upload behavior: when the generated RomFS.img has the same MD5 as the existing Drive file, the old Drive file is kept instead of uploading it again."
             if [[ "${BUILD_RESULT:-}" != "success" && -f "$RUNNER_TEMP/nxnative-universal/build.log" ]]; then
               echo
               echo "Last build-log lines:"
@@ -1847,6 +1886,8 @@ jobs:
             ${{ runner.temp }}/nxnative-universal/build.log
             ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace/logs/**
             ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace/profile/**
+            ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace/patched*/**/*.match.tsv
+            ${{ runner.temp }}/nxnative-universal/game-files/*_survey/**
           if-no-files-found: warn
           retention-days: 7
 
